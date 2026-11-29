@@ -1,14 +1,18 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import '../styles.css';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BudgetRepository } from '../domain/budgetRepository';
 import { createMockAccountRepository } from '../domain/accountRepository';
 import { type Account, defaultMonthlyRecords } from '../domain/account';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
 import { AccountPage } from './AccountPage';
 
-const renderPage = (initialAccounts?: Account[], defaultViewMode: 'aggregate' | 'account' = 'account') => {
+const renderPage = (
+  initialAccounts?: Account[],
+  defaultViewMode: 'aggregate' | 'account' = 'account',
+  incomeEndDate?: string,
+) => {
   const repository = createMockAccountRepository({ initialAccounts });
   const mockIncomeRepository: IncomeSourceRepository = {
     listIncomeSources: () => Promise.resolve([
@@ -21,6 +25,7 @@ const renderPage = (initialAccounts?: Account[], defaultViewMode: 'aggregate' | 
           {
             id: 'primary-period',
             startDate: '2026-01-01',
+            endDate: incomeEndDate,
             yearlyGrossAmount: 120000,
             netPercentage: 75,
           }
@@ -86,7 +91,23 @@ const renderPage = (initialAccounts?: Account[], defaultViewMode: 'aggregate' | 
   return repository;
 };
 
+const bankAccount = (overrides: Partial<Account> = {}): Account => ({
+  id: 'checking',
+  name: 'Checking',
+  type: 'Checking',
+  startingBalance: 1000,
+  startDate: '2026-01-01',
+  yieldRate: 0,
+  assignedIncomeSourceIds: [],
+  columns: [],
+  monthlyRecords: defaultMonthlyRecords(),
+  createdAt: '',
+  updatedAt: '',
+  ...overrides,
+});
+
 describe('AccountPage', () => {
+  beforeEach(() => vi.setSystemTime(new Date(2026, 10, 29, 12)));
   afterEach(() => vi.useRealTimers());
 
   it('updates an account from the edit modal', async () => {
@@ -225,7 +246,7 @@ describe('AccountPage', () => {
     await screen.findByText('Liberty Federal Credit Union');
     await userEvent.click(screen.getByText('Secondary Checking'));
 
-    expect(screen.getByText('Total Credits (Year)').nextElementSibling).toHaveTextContent(/\$\s*-/);
+    expect(screen.getByText('Total Credits').nextElementSibling).toHaveTextContent(/\$\s*-/);
   });
 
   it('enforces account name and starting balance limits in the modal', async () => {
@@ -779,6 +800,108 @@ describe('AccountPage', () => {
     expect(screen.getByText('Select Account')).toBeInTheDocument();
     expect(screen.getAllByText('Chase Checking').length).toBeGreaterThan(0);
   });
+  it('shares Rolling across both views and remembers the account year when returning to Calendar', async () => {
+    renderPage([bankAccount({ minimumAmount: 500 })]);
+    const user = userEvent.setup();
+    const switchControl = screen.getByRole('switch', { name: 'Rolling year' });
+    const ledgerMonths = () => within(screen.getByRole('table')).getAllByRole('row').slice(1)
+      .map((row) => within(row).getAllByRole('cell')[0].textContent);
+    expect(await screen.findByRole('region', { name: 'Calendar year 2026' })).toBeInTheDocument();
+    expect(switchControl).not.toBeChecked();
+    expect(ledgerMonths()).toHaveLength(12);
+    expect(ledgerMonths()).toEqual(expect.arrayContaining(['Jan-26', 'Dec-26']));
+
+    await user.click(screen.getByRole('button', { name: 'Previous year' }));
+    expect(screen.getByRole('region', { name: 'Calendar year 2025' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Additional Income Jan-25')).toBeDisabled();
+    await user.dblClick(screen.getByRole('button', { name: 'Next year' }));
+    expect(screen.getByRole('region', { name: 'Calendar year 2027' })).toBeInTheDocument();
+    expect(ledgerMonths()[0]).toBe('Jan-27');
+    expect(ledgerMonths().slice(-1)[0]).toBe('Dec-27');
+    expect(screen.getByRole('region', { name: 'Account Minimum' })).toHaveTextContent('November 2026');
+    expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
+
+    await user.tab();
+    expect(switchControl).toHaveFocus();
+    await user.keyboard(' ');
+    expect(switchControl).toBeChecked();
+    expect(switchControl).toHaveFocus();
+    const rollingMonths = ['May-26', 'Jun-26', 'Jul-26', 'Aug-26', 'Sep-26', 'Oct-26',
+      'Nov-26', 'Dec-26', 'Jan-27', 'Feb-27', 'Mar-27', 'Apr-27'];
+    expect(ledgerMonths()).toEqual(rollingMonths);
+    expect(screen.getByRole('region', { name: 'Rolling year · May 2026–Apr 2027' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Next year' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Bank Dashboard' }));
+    const chart = screen.getByRole('img', { name: /aggregate bank balance projection/i });
+    expect(chart).toHaveAccessibleDescription(/Rolling year · May 2026–Apr 2027/);
+    expect(Array.from(chart.querySelectorAll('.passive-income-bar-item > span:nth-last-child(2)'), (label) => label.textContent))
+      .toEqual(rollingMonths);
+    expect(chart.querySelector('[aria-current="date"]')).toHaveTextContent('Nov-26');
+    await user.click(switchControl);
+    expect(chart).toHaveAccessibleDescription(/Calendar year 2026/);
+    expect(within(chart).getByText('Jan-26')).toBeInTheDocument();
+    expect(within(chart).queryByText('Jan-27')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: 'Single Account View' }));
+    expect(screen.getByRole('region', { name: 'Calendar year 2027' })).toBeInTheDocument();
+  });
+
+  it('moves the rolling window across a year boundary when the current month changes', async () => {
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59));
+    renderPage([bankAccount()], 'aggregate');
+    const chart = await screen.findByRole('img', { name: /aggregate bank balance projection/i });
+    await userEvent.click(screen.getByRole('switch', { name: 'Rolling year' }));
+    expect(chart).toHaveAccessibleDescription(/Rolling year · Jun 2026–May 2027/);
+    vi.setSystemTime(new Date(2027, 0, 1, 0, 1));
+    fireEvent.focus(window);
+    expect(chart).toHaveAccessibleDescription(/Rolling year · Jul 2026–Jun 2027/);
+    expect(chart.querySelector('[aria-current="date"]')).toHaveTextContent('Jan-27');
+    await userEvent.click(screen.getByRole('switch', { name: 'Rolling year' }));
+    expect(chart).toHaveAccessibleDescription(/Calendar year 2027/);
+  });
+
+  it('carries balances across years and saves cross-year drafts and linked transfers by month', async () => {
+    const checking = bankAccount({
+      assignedIncomeSourceIds: ['income-source-primary'],
+      savingsAccountId: 'savings',
+      monthlyRecords: defaultMonthlyRecords().map((record) => ({
+        ...record,
+        additionalIncome: record.month === 'Dec-26' ? 200 : 0,
+      })),
+    });
+    const savings = bankAccount({ id: 'savings', name: 'Travel Savings', type: 'Savings', startingBalance: 500 });
+    const repository = renderPage([checking, savings], 'account', '2026-12-31');
+    const user = userEvent.setup();
+    const row = (month: string) => screen.getByRole('row', { name: new RegExp(`^${month}\\b`) });
+    await screen.findByText('Dec-26');
+    await user.type(screen.getByLabelText('Additional Income Nov-26'), '50');
+    await user.click(screen.getByRole('button', { name: 'Next year' }));
+    expect(within(row('Jan-27')).getAllByRole('cell')[1]).toHaveTextContent('$91,250.00');
+    expect(within(row('Jan-27')).getAllByRole('cell').slice(-1)[0]).toHaveTextContent('$91,250.00');
+    await user.type(screen.getByLabelText('Additional Income Jan-27'), '300');
+    await user.type(row('Jan-27').querySelector<HTMLInputElement>('[data-ledger-cell="savings-0"]')!, '100');
+
+    await user.click(screen.getByRole('switch', { name: 'Rolling year' }));
+    const summary = screen.getByRole('region', { name: 'Rolling year · May 2026–Apr 2027' });
+    expect(within(summary).getByText('Total Credits').nextElementSibling).toHaveTextContent('$60,550.00');
+    expect(within(row('Jan-27')).getAllByRole('cell').slice(-1)[0]).toHaveTextContent('$91,450.00');
+    const save = screen.getByRole('button', { name: /save changes/i });
+    await user.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    const saved = await repository.listAccounts();
+    expect(saved.find(({ id }) => id === checking.id)?.monthlyRecords).toEqual(expect.arrayContaining([
+      expect.objectContaining({ month: 'Nov-26', additionalIncome: 50 }),
+      expect.objectContaining({ month: 'Dec-26', additionalIncome: 200 }),
+      expect.objectContaining({ month: 'Jan-27', additionalIncome: 300, credit: 0, savings: 100 }),
+    ]));
+    expect(saved.find(({ id }) => id === savings.id)?.monthlyRecords).toContainEqual(
+      expect.objectContaining({ month: 'Jan-27', savings: 100 }),
+    );
+    await user.click(screen.getByRole('tab', { name: 'Bank Dashboard' }));
+    const chart = screen.getByRole('img', { name: /aggregate bank balance projection/i });
+    expect(chart).toHaveAccessibleDescription(/Jan 2027 \$92,050.00/);
+  });
+
   it('adds, persists, and includes monthly Additional Income in checking totals', async () => {
     const repository = renderPage();
 

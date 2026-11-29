@@ -391,6 +391,88 @@ p {
   margin-bottom: 24px;
 }
 
+.bank-view-toolbar,
+.bank-timeframe-controls,
+.bank-year-navigation {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bank-view-toolbar {
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.bank-timeframe-controls {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+
+.bank-year-navigation {
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.bank-year-navigation .secondary-action {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+.bank-period-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 4px;
+  border-radius: var(--md-sys-shape-corner-s);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.bank-period-switch:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.bank-period-switch[aria-checked="false"] > :first-child,
+.bank-period-switch[aria-checked="true"] > :last-child {
+  color: var(--md-sys-color-on-surface);
+}
+
+.bank-period-switch-track {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 40px;
+  height: 22px;
+  padding: 3px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+}
+
+.bank-period-switch-track::after {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background-color: var(--md-sys-color-on-surface-variant);
+}
+
+.bank-period-switch[aria-checked="true"] .bank-period-switch-track {
+  justify-content: flex-end;
+  border-color: var(--md-sys-color-primary);
+  background-color: var(--md-sys-color-primary-container);
+}
+
+.bank-period-switch[aria-checked="true"] .bank-period-switch-track::after {
+  background-color: var(--md-sys-color-primary);
+}
+
 .filter-tabs {
   display: inline-flex;
   border: 1px solid var(--md-sys-color-outline);
@@ -1176,6 +1258,13 @@ p {
   gap: 8px;
   min-width: 0;
   overflow-x: auto;
+}
+
+.bank-projection-bars { overflow: visible; }
+.bank-projection-breakdown { bottom: 100%; }
+@media (max-width: 1100px) {
+  .bank-projection-bars { overflow: auto; }
+  .bank-projection-breakdown { top: 4px; bottom: auto; }
 }
 
 .passive-income-bar-item {
@@ -5361,6 +5450,13 @@ button.security-result:hover {
   gap: 16px;
   align-content: start;
 }
+.bank-projection-period {
+  margin: 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+.account-year-summary .bank-projection-period { grid-column: 1 / -1; }
 .account-minimum-card dl { margin: 16px 0 0; }
 .account-minimum-card dl > div {
   display: flex;

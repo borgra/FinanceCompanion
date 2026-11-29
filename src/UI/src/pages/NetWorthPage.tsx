@@ -122,9 +122,13 @@ const computeBankingValues = (
 ) => {
   let currentStart = Number(account.startingBalance) || 0;
   const startCode = account.startDate?.slice(0, 7) ?? '2026-01';
+  const usesLegacySchedule = account.monthlyRecords.every((record) => projectionMonthsList.includes(record.month));
   return months.map((month) => {
     if (month.dateCode < startCode) return { month: month.name, value: 0 };
-    const record = account.monthlyRecords.find((candidate) => candidate.month.slice(0, 3) === month.name.slice(0, 3));
+    // The original 2026-only schedule projected the same monthly entries in later years.
+    const record = usesLegacySchedule
+      ? account.monthlyRecords.find((candidate) => candidate.month.slice(0, 3) === month.name.slice(0, 3))
+      : account.monthlyRecords.find((candidate) => candidate.month === month.name);
     if (!record) return { month: month.name, value: currentStart };
     const credit = account.type === 'Savings'
       ? Number(record.credit) || 0

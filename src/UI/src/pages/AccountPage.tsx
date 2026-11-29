@@ -19,8 +19,11 @@ import {
   type AccountType,
   emptyAccountDraft,
   toAccountDraft,
-  defaultMonthlyRecords,
 } from '../domain/account';
+import {
+  type ProjectionMonth, calendarStart, emptyProjectionRecord, formatProjectionMonth, monthDistance,
+  projectionMonth, projectionMonthsFrom, recordMonthCode, updateProjectionRecords, yearOf,
+} from '../domain/bankProjectionPeriod';
 
 type AccountPageProps = {
   incomeRepository: IncomeSourceRepository;
@@ -87,7 +90,7 @@ const getMonthlyNetIncomeForMonth = (
       const startMonth = p.startDate.slice(0, 7);
       const endMonth = p.endDate ? p.endDate.slice(0, 7) : '9999-12';
       return startMonth <= monthCode && monthCode <= endMonth;
-    }) ?? source.periods[source.periods.length - 1];
+    });
 
     if (period) {
       const monthlyGross = period.yearlyGrossAmount / 12;
@@ -104,8 +107,36 @@ const sortAccounts = (items: Account[]) =>
     return typeDelta || a.name.localeCompare(b.name);
   });
 
+const openingMonth = (account: Pick<Account, 'startDate'>) =>
+  account.startDate?.slice(0, 7) || '2026-01';
+
+const linkedSavingsRecords = (savings: Account, contributors: Pick<Account, 'monthlyRecords' | 'startDate'>[]) => {
+  const transfers = new Map<string, number>();
+  const savingsOpeningMonth = openingMonth(savings);
+  for (const account of contributors) {
+    const contributorOpeningMonth = openingMonth(account);
+    for (const record of account.monthlyRecords) {
+      const dateCode = recordMonthCode(record.month);
+      if (dateCode && dateCode >= contributorOpeningMonth && dateCode >= savingsOpeningMonth && record.savings) {
+        transfers.set(dateCode, sumMoney(transfers.get(dateCode) ?? 0, record.savings));
+      }
+    }
+  }
+  const months = new Set(transfers.keys());
+  for (const record of savings.monthlyRecords) {
+    const dateCode = recordMonthCode(record.month);
+    if (dateCode) months.add(dateCode);
+  }
+  return updateProjectionRecords(
+    savings.monthlyRecords,
+    Array.from(months, (code) => projectionMonth(code)),
+    (record, dateCode) => ({ ...record, savings: transfers.get(dateCode) ?? 0 }),
+  );
+};
+
 type ComputedRecord = {
   month: string;
+  dateCode: string;
   start: number;
   credit: number;
   additionalIncome: number;
@@ -117,96 +148,63 @@ type ComputedRecord = {
   net: number;
 };
 
-type ProjectionMonth = {
-  name: string;
-  dateCode: string;
-};
-
 type ColumnModalMode = 'custom' | 'budget';
-
-const getCurrentProjectionMonth = (projectionMonths: ProjectionMonth[], currentDateCode: string) => {
-  return projectionMonths.find((month) => month.dateCode === currentDateCode) ?? projectionMonths[0];
-};
 
 const computeAccountRecords = (
   account: Account,
   incomeSources: IncomeSource[],
-  projectionMonths: ProjectionMonth[],
-): ComputedRecord[] => {
+  firstMonth: string,
+  lastMonth: string,
+): Map<string, ComputedRecord> => {
   let currentStart = 0;
-  let balanceRealized = false;
-  const startCode = account.startDate ? account.startDate.slice(0, 7) : '2026-01';
+  const startCode = openingMonth(account);
   const assignedIncomeSourceIds = account.assignedIncomeSourceIds || [];
+  const savedRecords = new Map(account.monthlyRecords.map((record) => [recordMonthCode(record.month), record]));
+  const firstCalculatedMonth = startCode < firstMonth ? startCode : firstMonth;
+  const computedRecords = new Map<string, ComputedRecord>();
 
-  return account.monthlyRecords.map((record) => {
-    const monthCode = projectionMonths.find((m) => m.name === record.month)?.dateCode || '2026-01';
-
-    let start = 0;
-    let credit = 0;
-    let additionalIncome = 0;
+  // Compute every month from the opening balance before taking the visible slice.
+  const monthCount = monthDistance(firstCalculatedMonth, lastMonth) + 1;
+  for (let offset = 0; offset < monthCount; offset += 1) {
+    const { name, dateCode } = projectionMonth(firstCalculatedMonth, offset);
+    const record = dateCode >= startCode ? savedRecords.get(dateCode) : undefined;
+    const start = dateCode === startCode ? Number(account.startingBalance) || 0 : currentStart;
+    const credit = account.type === 'Savings'
+      ? Number(record?.credit) || 0
+      : dateCode >= startCode ? getMonthlyNetIncomeForMonth(incomeSources, dateCode, assignedIncomeSourceIds) : 0;
+    const additionalIncome = account.type === 'Checking' ? Number(record?.additionalIncome) || 0 : 0;
     const outflows: Record<string, number> = {};
     let expenses = 0;
-    let invest = 0;
-    let savings = 0;
-    let net = 0;
-
-    if (monthCode < startCode) {
-      return {
-        month: record.month,
-        start,
-        credit,
-        additionalIncome,
-        outflows,
-        expenses,
-        subtotal: 0,
-        invest,
-        savings,
-        net,
-      };
-    }
-
-    if (!balanceRealized) {
-      start = Number(account.startingBalance) || 0;
-      balanceRealized = true;
-    } else {
-      start = currentStart;
-    }
-
-    credit =
-      account.type === 'Savings'
-        ? Number(record.credit) || 0
-        : getMonthlyNetIncomeForMonth(incomeSources, monthCode, assignedIncomeSourceIds);
-    additionalIncome = account.type === 'Checking' ? Number(record.additionalIncome) || 0 : 0;
 
     account.columns.forEach((col) => {
-      const val = Number(record.outflows[col.id]) || 0;
+      const val = Number(record?.outflows[col.id]) || 0;
       outflows[col.id] = val;
       expenses = sumMoney(expenses, val);
     });
 
-    invest = Number(record.invest) || 0;
-    savings = Number(record.savings) || 0;
-    if (account.type === 'Savings') {
-      net = sumMoney(start, credit, additionalIncome, -expenses, -invest, savings);
-    } else {
-      net = sumMoney(start, credit, additionalIncome, -expenses, -invest, -savings);
-    }
+    const invest = Number(record?.invest) || 0;
+    const savings = Number(record?.savings) || 0;
+    const isSavings = account.type === 'Savings';
+    const net = sumMoney(start, credit, additionalIncome, -expenses, -invest, isSavings ? savings : -savings);
     currentStart = net;
 
-    return {
-      month: record.month,
+    if (dateCode < firstMonth) continue;
+    computedRecords.set(dateCode, {
+      month: name,
+      dateCode,
       start,
       credit,
       additionalIncome,
       outflows,
       expenses,
       subtotal:
-        sumMoney(start, credit, additionalIncome, -expenses, account.type === 'Savings' ? savings : 0),
+        sumMoney(start, credit, additionalIncome, -expenses, isSavings ? savings : 0),
       invest,
       savings,
       net,
-    };
-  });
+    });
+  }
+  return computedRecords;
 };
 
 export function AccountPage({
@@ -225,6 +223,10 @@ export function AccountPage({
   const [currentMonthCode, setCurrentMonthCode] = useState(localMonthCode);
 
   const [viewMode, setViewMode] = useState<'aggregate' | 'account'>(defaultViewMode);
+  const [isRolling, setIsRolling] = useState(false);
+  const [selectedYear, setSelectedYear] = useState<number>();
+  const currentYear = yearOf(currentMonthCode);
+  const calendarYear = viewMode === 'account' ? selectedYear ?? currentYear : currentYear;
   const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
   const [showMinimumMigration, setShowMinimumMigration] = useState(() => {
     try { return localStorage.getItem('finance-companion-emergency-threshold') !== null; }
@@ -335,7 +337,11 @@ export function AccountPage({
   const openCreateAccountModal = () => {
     modalOpener.current = document.activeElement as HTMLElement;
     setModalAccountId(null);
-    setModalDraft(emptyAccountDraft());
+    setModalDraft({
+      ...emptyAccountDraft(),
+      startDate: `${calendarStart(currentYear)}-01`,
+      monthlyRecords: [],
+    });
     setModalSaveError(undefined);
     setSaveError(undefined);
     setIsModalOpen(true);
@@ -375,20 +381,14 @@ export function AccountPage({
     setSelectedBudgetSubCategoryId('');
   };
 
-  const projectionMonths = useMemo(() => [
-    { name: 'Jan-26', dateCode: '2026-01' },
-    { name: 'Feb-26', dateCode: '2026-02' },
-    { name: 'Mar-26', dateCode: '2026-03' },
-    { name: 'Apr-26', dateCode: '2026-04' },
-    { name: 'May-26', dateCode: '2026-05' },
-    { name: 'Jun-26', dateCode: '2026-06' },
-    { name: 'Jul-26', dateCode: '2026-07' },
-    { name: 'Aug-26', dateCode: '2026-08' },
-    { name: 'Sep-26', dateCode: '2026-09' },
-    { name: 'Oct-26', dateCode: '2026-10' },
-    { name: 'Nov-26', dateCode: '2026-11' },
-    { name: 'Dec-26', dateCode: '2026-12' },
-  ], []);
+  const firstVisibleMonth = isRolling ? projectionMonth(currentMonthCode, -6).dateCode : calendarStart(calendarYear);
+  const projectionMonths = useMemo(() => projectionMonthsFrom(firstVisibleMonth), [firstVisibleMonth]);
+  const lastVisibleMonth = projectionMonths[projectionMonths.length - 1];
+  const periodLabel = isRolling
+    ? `Rolling year · ${formatProjectionMonth(projectionMonths[0])}–${formatProjectionMonth(lastVisibleMonth)}`
+    : `Calendar year ${calendarYear}`;
+  const firstComputedMonth = firstVisibleMonth < currentMonthCode ? firstVisibleMonth : currentMonthCode;
+  const lastComputedMonth = lastVisibleMonth.dateCode > currentMonthCode ? lastVisibleMonth.dateCode : currentMonthCode;
 
   // Load all accounts, income sources, and budget categories.
   useEffect(() => {
@@ -424,11 +424,7 @@ export function AccountPage({
   // Sync draft state on account switch
   useEffect(() => {
     if (!selectedAccount) return;
-    const accountCopy = JSON.parse(JSON.stringify(selectedAccount));
-    if (!accountCopy.monthlyRecords || accountCopy.monthlyRecords.length === 0) {
-      accountCopy.monthlyRecords = defaultMonthlyRecords();
-    }
-    setDraftAccount(accountCopy);
+    setDraftAccount(selectedAccount);
     setNewColumnName('');
     setIsDirty(false);
     setSaveError(undefined);
@@ -460,14 +456,11 @@ export function AccountPage({
       : undefined;
     const savingsDraft = savingsAccount ? {
       ...toAccountDraft(savingsAccount),
-      monthlyRecords: savingsAccount.monthlyRecords.map((record) => ({
-        ...record,
-        savings: sumMoney(
-          draft.monthlyRecords.find((item) => item.month === record.month)?.savings ?? 0,
-          ...accounts.filter((account) => account.id !== accountId && account.type === 'Checking' && account.savingsAccountId === savingsAccount.id)
-            .map((account) => account.monthlyRecords.find((item) => item.month === record.month)?.savings ?? 0),
-        ),
-      })),
+      monthlyRecords: linkedSavingsRecords(savingsAccount, [
+        draft,
+        ...accounts.filter((account) =>
+          account.id !== accountId && account.type === 'Checking' && account.savingsAccountId === savingsAccount.id),
+      ]),
     } : undefined;
     if (accountId) {
       // The existing batch endpoint commits both linked ledgers together.
@@ -509,16 +502,16 @@ export function AccountPage({
         icon: col.icon,
       }));
 
-      const recordsPayload = draftAccount.monthlyRecords.map((r, mIdx) => {
-        const monthCode = projectionMonths[mIdx]?.dateCode || '2026-01';
+      const recordsPayload = draftAccount.monthlyRecords.map((r) => {
+        const monthCode = recordMonthCode(r.month);
         const derivedCredit =
           draftAccount.type === 'Savings'
             ? Number(r.credit) || 0
-            : getMonthlyNetIncomeForMonth(
+            : monthCode ? getMonthlyNetIncomeForMonth(
                 incomeSources,
                 monthCode,
                 draftAccount.assignedIncomeSourceIds || [],
-              );
+              ) : r.credit;
         return {
           ...r,
           credit: derivedCredit,
@@ -589,16 +582,21 @@ export function AccountPage({
         icon: col.icon,
       }));
 
-      const recordsPayload = (modalDraft.monthlyRecords.length > 0 ? modalDraft.monthlyRecords : emptyAccountDraft().monthlyRecords).map((r, mIdx) => {
-        const monthCode = projectionMonths[mIdx]?.dateCode || '2026-01';
+      const startDate = modalDraft.startDate || `${calendarStart(currentYear)}-01`;
+      const initialRecordsYear = Math.max(currentYear, yearOf(startDate));
+      const records = isEditingAccount
+        ? modalDraft.monthlyRecords
+        : projectionMonthsFrom(calendarStart(initialRecordsYear)).map(emptyProjectionRecord);
+      const recordsPayload = records.map((r) => {
+        const monthCode = recordMonthCode(r.month);
         const derivedCredit =
           modalDraft.type === 'Savings'
             ? Number(r.credit) || 0
-            : getMonthlyNetIncomeForMonth(
+            : monthCode ? getMonthlyNetIncomeForMonth(
                 incomeSources,
                 monthCode,
                 modalDraft.assignedIncomeSourceIds,
-              );
+              ) : r.credit;
         return {
           ...r,
           credit: derivedCredit,
@@ -614,7 +612,7 @@ export function AccountPage({
         type: modalDraft.type,
         startingBalance: String(balanceNum),
         minimumAmount: modalDraft.minimumAmount,
-        startDate: modalDraft.startDate || '2026-01-01',
+        startDate,
         yieldRate: String(Number(modalDraft.yieldRate) || 0),
         assignedIncomeSourceIds:
           modalDraft.type === 'Investment' ? [] : modalDraft.assignedIncomeSourceIds,
@@ -678,63 +676,34 @@ export function AccountPage({
     }
   };
 
-  const updateCell = (index: number, field: 'credit' | 'additionalIncome' | 'invest' | 'savings', value: string) => {
-    if (!draftAccount) return;
-    const val = parseMoneyInput(value);
-    const nextRecords = draftAccount.monthlyRecords.map((r, idx) =>
-      idx === index ? { ...r, [field]: val } : r,
-    );
-    setDraftAccount({ ...draftAccount, monthlyRecords: nextRecords });
-    setIsDirty(true);
-  };
-
-  const updateOutflowCell = (index: number, colId: string, value: string) => {
-    if (!draftAccount) return;
-    const val = parseMoneyInput(value);
-    const nextRecords = draftAccount.monthlyRecords.map((r, idx) =>
-      idx === index
-        ? {
-            ...r,
-            outflows: {
-              ...r.outflows,
-              [colId]: val,
-            },
-          }
-        : r,
-    );
-    setDraftAccount({ ...draftAccount, monthlyRecords: nextRecords });
-    setIsDirty(true);
-  };
-
-  const fillDownCell = (
-    index: number,
+  const updateCell = (
+    month: ProjectionMonth,
     field: 'credit' | 'additionalIncome' | 'invest' | 'savings',
     value: string,
+    fillDown = false,
   ) => {
-    if (!draftAccount) return;
-    const val = parseMoneyInput(value);
-    const nextRecords = draftAccount.monthlyRecords.map((record, rowIndex) =>
-      rowIndex >= index ? { ...record, [field]: val } : record,
-    );
-    setDraftAccount({ ...draftAccount, monthlyRecords: nextRecords });
+    const amount = parseMoneyInput(value);
+    const months = fillDown ? projectionMonths.filter((item) => item.dateCode >= month.dateCode) : [month];
+    setDraftAccount((previous) => previous && {
+      ...previous,
+      monthlyRecords: updateProjectionRecords(previous.monthlyRecords, months, (record) => ({
+        ...record,
+        [field]: amount,
+      })),
+    });
     setIsDirty(true);
   };
 
-  const fillDownOutflowCell = (index: number, colId: string, value: string) => {
-    if (!draftAccount) return;
-    const val = parseMoneyInput(value);
-    const nextRecords = draftAccount.monthlyRecords.map((record, rowIndex) =>
-      rowIndex >= index
-        ? {
-            ...record,
-            outflows: {
-              ...record.outflows,
-              [colId]: val,
-            },
-          }
-        : record,
-    );
-    setDraftAccount({ ...draftAccount, monthlyRecords: nextRecords });
+  const updateOutflowCell = (month: ProjectionMonth, colId: string, value: string, fillDown = false) => {
+    const amount = parseMoneyInput(value);
+    const months = fillDown ? projectionMonths.filter((item) => item.dateCode >= month.dateCode) : [month];
+    setDraftAccount((previous) => previous && {
+      ...previous,
+      monthlyRecords: updateProjectionRecords(previous.monthlyRecords, months, (record) => ({
+        ...record,
+        outflows: { ...record.outflows, [colId]: amount },
+      })),
+    });
     setIsDirty(true);
   };
 
@@ -786,7 +755,7 @@ export function AccountPage({
             icon: 'payments',
           },
         ];
-    const monthlyRecords = draftAccount.monthlyRecords.map((record) => ({
+    const monthlyRecords = updateProjectionRecords(draftAccount.monthlyRecords, projectionMonths, (record) => ({
       ...record,
       outflows: {
         ...record.outflows,
@@ -858,37 +827,35 @@ export function AccountPage({
   const isSavingsLedger = draftAccount?.type === 'Savings';
 
   // Simulation calculations with dynamic balance realization and cascading
-  const computedRecords = useMemo((): ComputedRecord[] => {
-    if (!draftAccount) return [];
-
-    return computeAccountRecords(draftAccount, incomeSources, projectionMonths);
-  }, [draftAccount, projectionMonths, incomeSources]);
-
-  const currentProjectionMonth = useMemo(
-    () => getCurrentProjectionMonth(projectionMonths, currentMonthCode),
-    [projectionMonths, currentMonthCode],
+  const draftProjections = useMemo(
+    () => draftAccount && computeAccountRecords(draftAccount, incomeSources, firstComputedMonth, lastComputedMonth),
+    [draftAccount, incomeSources, firstComputedMonth, lastComputedMonth],
   );
-  // Use saved monthly records for an empty legacy ledger; auto-created draft rows
-  // must not turn missing current-month data into an invented balance.
-  const minimumCurrentAmount = selectedAccount && draftAccount?.id === selectedAccount.id
-    ? currentMinimumBalance(selectedAccount, computedRecords, projectionMonths, currentMonthCode)
+  const computedRecords = useMemo(
+    () => projectionMonths.flatMap(({ dateCode }) => draftProjections?.get(dateCode) ?? []),
+    [draftProjections, projectionMonths],
+  );
+  const currentProjectionMonth = projectionMonth(currentMonthCode);
+  const currentDraftProjection = draftProjections?.get(currentMonthCode);
+  const minimumCurrentAmount = draftAccount?.id === selectedAccount?.id && draftAccount && currentDraftProjection
+    ? currentMinimumBalance(draftAccount, [currentDraftProjection], [currentProjectionMonth], currentMonthCode)
     : undefined;
   const currentMonthLabel = new Date(`${currentMonthCode}-01T12:00:00`).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
-  const currentBalanceByAccountId = useMemo(() => {
-    return new Map(
-      accounts.map((account) => {
-        const records = computeAccountRecords(account, incomeSources, projectionMonths);
-        const currentRecord = records.find((record) => record.month === currentProjectionMonth.name);
-        return [account.id, currentRecord?.net ?? account.startingBalance];
-      }),
-    );
-  }, [accounts, currentProjectionMonth.name, incomeSources, projectionMonths]);
+  const savedProjectionStart = viewMode === 'aggregate' ? firstComputedMonth : currentMonthCode;
+  const savedProjectionEnd = viewMode === 'aggregate' ? lastComputedMonth : currentMonthCode;
+  const savedProjectionsByAccountId = useMemo(() => new Map(
+    sortedAccounts.map((account) => [
+      account.id,
+      computeAccountRecords(account, incomeSources, savedProjectionStart, savedProjectionEnd),
+    ]),
+  ), [sortedAccounts, incomeSources, savedProjectionStart, savedProjectionEnd]);
+  const currentBalanceByAccountId = useMemo(() => new Map(
+    Array.from(savedProjectionsByAccountId, ([id, records]) => [id, records.get(currentMonthCode)?.net ?? 0]),
+  ), [savedProjectionsByAccountId, currentMonthCode]);
 
   // Overall sums/averages for KPIs and Summary Table footer
   const summaryTotals = useMemo(() => {
-    if (computedRecords.length === 0) return { creditSum: 0, expenseSum: 0, investSum: 0, savingsSum: 0, checkingEnding: 0 };
-    
     let creditSum = 0;
     let expenseSum = 0;
     let investSum = 0;
@@ -901,36 +868,19 @@ export function AccountPage({
       savingsSum += r.savings;
     });
 
-    const checkingEnding = computedRecords[computedRecords.length - 1]?.net || 0;
-
     return {
       creditSum,
       expenseSum,
       investSum,
       savingsSum,
-      checkingEnding,
     };
   }, [computedRecords]);
 
-  const totalMonthlyIncome = useMemo(() => {
-    const currentMonthCode = currentProjectionMonth.dateCode;
-    let totalNet = 0;
-    const activeSources = incomeSources.filter((s) => s.status === 'Active');
-    for (const source of activeSources) {
-      const period = source.periods.find((p) => {
-        const startMonth = p.startDate.slice(0, 7);
-        const endMonth = p.endDate ? p.endDate.slice(0, 7) : '9999-12';
-        return startMonth <= currentMonthCode && currentMonthCode <= endMonth;
-      }) ?? source.periods[source.periods.length - 1];
-
-      if (period) {
-        const monthlyGross = period.yearlyGrossAmount / 12;
-        const monthlyNet = monthlyGross * (period.netPercentage / 100);
-        totalNet += monthlyNet;
-      }
-    }
-    return Math.round(totalNet);
-  }, [incomeSources, currentProjectionMonth.dateCode]);
+  const totalMonthlyIncome = useMemo(() => getMonthlyNetIncomeForMonth(
+    incomeSources,
+    currentMonthCode,
+    incomeSources.map(({ id }) => id),
+  ), [incomeSources, currentMonthCode]);
 
   const totalMonthlyBudget = useMemo(() => {
     let sum = 0;
@@ -959,18 +909,20 @@ export function AccountPage({
   }, [sortedAccounts, currentBalanceByAccountId]);
 
   const monthlyAggregates = useMemo(() => {
+    if (viewMode !== 'aggregate') return [];
     return projectionMonths.map((month) => {
-      const total = sortedAccounts.reduce((sum, account) => {
-        const records = computeAccountRecords(account, incomeSources, projectionMonths);
-        const record = records.find((r) => r.month === month.name);
-        return sumMoney(sum, record?.net ?? 0);
-      }, 0);
+      const contributions = sortedAccounts.map((account) => ({
+        id: account.id,
+        name: account.name,
+        amount: savedProjectionsByAccountId.get(account.id)?.get(month.dateCode)?.net ?? 0,
+      }));
       return {
-        name: month.name,
-        total,
+        ...month,
+        contributions,
+        total: sumMoney(...contributions.map(({ amount }) => amount)),
       };
     });
-  }, [sortedAccounts, incomeSources, projectionMonths]);
+  }, [viewMode, sortedAccounts, savedProjectionsByAccountId, projectionMonths]);
 
   const maxAggregateMonthTotal = useMemo(() => {
     return Math.max(...monthlyAggregates.map((m) => m.total), 0);
@@ -1007,7 +959,7 @@ export function AccountPage({
       ) : null}
 
       {/* View Mode Toggle */}
-      <section className="toolbar" aria-label="Bank Management views" style={{ marginBottom: '20px' }}>
+      <section className="toolbar bank-view-toolbar" aria-label="Bank Management views and timeframe">
         <div className="filter-tabs" role="tablist" aria-label="Bank Management views">
           <button
             aria-selected={viewMode === 'aggregate'}
@@ -1026,6 +978,47 @@ export function AccountPage({
             onClick={() => { setCurrentMonthCode(localMonthCode()); setViewMode('account'); }}
           >
             Single Account View
+          </button>
+        </div>
+        <div className="bank-timeframe-controls">
+          {viewMode === 'account' && !isRolling ? (
+            <div className="bank-year-navigation" role="group" aria-label="Calendar year">
+              <button
+                className="secondary-action"
+                type="button"
+                aria-label="Previous year"
+                disabled={calendarYear <= 1}
+                onClick={() => setSelectedYear(calendarYear - 1)}
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">chevron_left</span>
+              </button>
+              <span>{calendarYear}</span>
+              <button
+                className="secondary-action"
+                type="button"
+                aria-label="Next year"
+                disabled={calendarYear >= 9999}
+                onClick={() => setSelectedYear(calendarYear + 1)}
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">chevron_right</span>
+              </button>
+            </div>
+          ) : null}
+          <button
+            className="bank-period-switch"
+            type="button"
+            role="switch"
+            aria-label="Rolling year"
+            aria-checked={isRolling}
+            onClick={() => {
+              setCurrentMonthCode(localMonthCode());
+              setHoveredMonth(null);
+              setIsRolling((previous) => !previous);
+            }}
+          >
+            <span aria-hidden="true">Calendar</span>
+            <span className="bank-period-switch-track" aria-hidden="true" />
+            <span aria-hidden="true">Rolling</span>
           </button>
         </div>
       </section>
@@ -1139,33 +1132,37 @@ export function AccountPage({
 
           <section className="passive-income-chart-section" aria-labelledby="aggregate-chart-heading" style={{ marginBottom: '32px' }}>
             <div className="passive-income-section-heading">
-              <h3 id="aggregate-chart-heading">Bank Monthly Projections</h3>
+              <div>
+                <h3 id="aggregate-chart-heading">Bank Monthly Projections</h3>
+                <p className="bank-projection-period" id="aggregate-projection-period" aria-live="polite">{periodLabel}</p>
+              </div>
               <span>
                 {hasMinimum
                   ? 'Green: meets Total Account Minimum. Amber: below Total Account Minimum. Combined coverage does not mean each account meets its minimum.'
                   : 'No account minimums configured. Bars show projected balances without a minimum target.'}
               </span>
             </div>
-            <div className="passive-income-chart" role="img" aria-label={`Aggregate bank balance projection by month. Current month: ${currentProjectionMonth.name}`} aria-describedby="aggregate-minimum-description">
-              <span className="sr-only" id="aggregate-minimum-description">{hasMinimum ? `Total Account Minimum: ${currencyFormatter.format(threshold)}. ${monthlyAggregates.map((month) => `${month.name}: ${moneyCents(month.total) >= moneyCents(threshold) ? 'meets' : 'below'} Total Account Minimum`).join('. ')}. Combined coverage does not mean each account meets its minimum.` : 'No account minimums configured. No minimum target is applied.'}</span>
+            <div className="passive-income-chart" role="img" aria-label={`Aggregate bank balance projection by month. Current month: ${currentProjectionMonth.name}`} aria-describedby="aggregate-projection-period aggregate-minimum-description">
+              <span className="sr-only" id="aggregate-minimum-description">
+                {hasMinimum
+                  ? `Total Account Minimum: ${currencyFormatter.format(threshold)}. Combined coverage does not mean each account meets its minimum.`
+                  : 'No account minimums configured.'}
+                {' '}{monthlyAggregates.map((month) => {
+                  const balance = `${formatProjectionMonth(month)} ${currencyFormatter.format(month.total)}`;
+                  if (!hasMinimum) return balance;
+                  return `${balance}, ${moneyCents(month.total) >= moneyCents(threshold) ? 'meets' : 'below'} Total Account Minimum`;
+                }).join('. ')}.
+              </span>
               <div className="passive-income-y-axis">
                 <span>{formatMoney(maxAggregateMonthTotal)}</span>
                 <span>{formatMoney(maxAggregateMonthTotal / 2)}</span>
                 <span>$0</span>
               </div>
-              <div className="passive-income-bars" style={{ overflow: 'visible' }}>
+              <div className="passive-income-bars bank-projection-bars">
                 {monthlyAggregates.map((month) => {
                   const isAbove = moneyCents(month.total) >= moneyCents(threshold);
                   
-                  // Compute checking + savings account contributions for this month
-                  const contributions = sortedAccounts.map((account) => {
-                    const records = computeAccountRecords(account, incomeSources, projectionMonths);
-                    const record = records.find((r) => r.month === month.name);
-                    return {
-                      name: account.name,
-                      amount: Math.max(record?.net ?? 0, 0),
-                    };
-                  });
+                  const { contributions } = month;
 
                   const greenShades = ['#059669', '#10b981', '#34d399', '#6ee7b7', '#a7f3d0'];
                   const amberShades = ['#d97706', '#f59e0b', '#fbbf24', '#fcd34d', '#fde68a'];
@@ -1177,23 +1174,22 @@ export function AccountPage({
                     ? 'rgba(52, 211, 153, 0.04)'
                     : 'rgba(251, 191, 36, 0.04)';
 
-                  const isHovered = hoveredMonth === month.name;
-                  const isCurrentMonth = month.name === currentProjectionMonth.name;
+                  const isHovered = hoveredMonth === month.dateCode;
+                  const isCurrentMonth = month.dateCode === currentMonthCode;
 
                   return (
                     <div
                       className="passive-income-bar-item"
-                      key={month.name}
+                      key={month.dateCode}
                       aria-current={isCurrentMonth ? 'date' : undefined}
-                      onMouseEnter={() => setHoveredMonth(month.name)}
+                      onMouseEnter={() => setHoveredMonth(month.dateCode)}
                       onMouseLeave={() => setHoveredMonth(null)}
                       style={{ display: 'grid', gridTemplateRows: hasMinimum ? 'minmax(150px, 1fr) 20px 20px 32px' : 'minmax(150px, 1fr) 20px 20px', gap: '4px', textAlign: 'center', position: 'relative' }}
                     >
                       {/* Hover Tooltip Breakdown */}
                       {isHovered && (
-                        <div style={{
+                        <div className="bank-projection-breakdown" style={{
                           position: 'absolute',
-                          bottom: '100%',
                           left: '50%',
                           transform: 'translateX(-50%)',
                           marginBottom: '8px',
@@ -1210,7 +1206,7 @@ export function AccountPage({
                             {month.name} Breakdown
                           </div>
                           {contributions.map((contrib) => (
-                            <div key={contrib.name} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', gap: '8px', marginBottom: '3px' }}>
+                            <div key={contrib.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', gap: '8px', marginBottom: '3px' }}>
                               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '130px', textAlign: 'left' }}>
                                 {contrib.name}
                               </span>
@@ -1239,7 +1235,7 @@ export function AccountPage({
                       >
                         {contributions.map((contrib, idx) => {
                           const segmentHeight = maxAggregateMonthTotal > 0
-                            ? (contrib.amount / maxAggregateMonthTotal) * 100
+                            ? (Math.max(contrib.amount, 0) / maxAggregateMonthTotal) * 100
                             : 0;
                           const segmentColor = !hasMinimum ? 'var(--md-sys-color-on-surface-variant)' : isAbove
                             ? greenShades[idx % greenShades.length]
@@ -1247,7 +1243,7 @@ export function AccountPage({
 
                           return (
                             <span
-                              key={contrib.name}
+                              key={contrib.id}
                               style={{
                                 height: `${segmentHeight}%`,
                                 backgroundColor: segmentColor,
@@ -1720,7 +1716,7 @@ export function AccountPage({
                 <div>
                   <h2 style={{ fontSize: '1.25rem', fontFamily: 'var(--md-sys-font-display)', fontWeight: 800 }}>
                     {draftAccount.name || 'Untitled Account'}
-                    <button className="edit-title-btn" aria-label="Edit account" onClick={() => openEditAccountModal(draftAccount)}>
+                    <button className="edit-title-btn" aria-label="Edit account" disabled={isSaving} onClick={() => openEditAccountModal(draftAccount)}>
                       <span className="material-symbols-outlined">edit</span>
                     </button>
                   </h2>
@@ -1738,9 +1734,10 @@ export function AccountPage({
                 </div>
               </div>
 
-              {/* Account totals keep the savings APY beside the related annual summary. */}
+              {/* Account totals for the selected projection period. */}
               <div className="account-summary-grid">
-              <div className="account-year-summary">
+              <section className="account-year-summary" aria-labelledby="account-projection-period">
+                <h3 className="bank-projection-period" id="account-projection-period" aria-live="polite">{periodLabel}</h3>
                 {draftAccount.type === 'Savings' ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Yield / APY</span>
@@ -1749,25 +1746,25 @@ export function AccountPage({
                 ) : null}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>
-                    {isSavingsLedger ? 'Total Interest (Year)' : 'Total Credits (Year)'}
+                    {isSavingsLedger ? 'Total Interest' : 'Total Credits'}
                   </span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: '#34d399' }}>{formatMoney(summaryTotals.creditSum)}</strong>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Expenses (Year)</span>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Expenses</span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--md-sys-color-error)' }}>
                     {summaryTotals.expenseSum > 0 ? `-${formatMoney(summaryTotals.expenseSum)}` : formatMoney(0)}
                   </strong>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Investments (Year)</span>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Investments</span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: '#38bdf8' }}>{formatMoney(summaryTotals.investSum)}</strong>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Savings (Year)</span>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Savings</span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: '#38bdf8' }}>{formatMoney(summaryTotals.savingsSum)}</strong>
                 </div>
-              </div>
+              </section>
               {(selectedAccount.minimumAmount ?? 0) > 0 ? (
                 <section className="account-minimum-card" aria-labelledby="account-minimum-heading" aria-live="polite">
                   <h3 id="account-minimum-heading">Account Minimum</h3>
@@ -1790,6 +1787,7 @@ export function AccountPage({
                     className="secondary-action"
                     type="button"
                     onClick={openColumnModal}
+                    disabled={isSaving}
                     style={{ minHeight: '30px', padding: '0 10px', fontSize: '0.75rem' }}
                   >
                     Add
@@ -1844,11 +1842,11 @@ export function AccountPage({
                             icon={col.icon}
                             isEditable
                             title={col.name}
-                            isMoveLeftDisabled={index === 0}
-                            isMoveRightDisabled={index === activeColumns.length - 1}
+                            isMoveLeftDisabled={isSaving || index === 0}
+                            isMoveRightDisabled={isSaving || index === activeColumns.length - 1}
                             onMoveLeft={() => moveAccountColumn(col.id, -1)}
                             onMoveRight={() => moveAccountColumn(col.id, 1)}
-                            onRemove={() => removeAccountColumn(col.id)}
+                            onRemove={isSaving ? undefined : () => removeAccountColumn(col.id)}
                           >
                             {col.name.length > 15 ? `${col.name.slice(0, 12)}...` : col.name}
                           </FinanceTableHeaderCell>
@@ -1887,9 +1885,10 @@ export function AccountPage({
                     </thead>
                     <tbody>
                       {computedRecords.map((row, m) => {
-                        const isCurrent = row.month === currentProjectionMonth.name;
-                        // Forecast calculations are standard, no amber highlighting
-                        const isForecast = ['Aug-26', 'Sep-26', 'Oct-26', 'Nov-26', 'Dec-26'].includes(row.month);
+                        const month = { name: row.month, dateCode: row.dateCode };
+                        const isCurrent = row.dateCode === currentMonthCode;
+                        const isForecast = row.dateCode > currentMonthCode;
+                        const isRowReadOnly = isSaving || row.dateCode < openingMonth(draftAccount);
                         const rowClass = isCurrent
                           ? 'excel-row-current'
                           : isForecast
@@ -1897,7 +1896,7 @@ export function AccountPage({
                           : 'excel-row-actual';
 
                         return (
-                          <tr key={row.month} className={rowClass}>
+                          <tr key={row.dateCode} className={rowClass} aria-current={isCurrent ? 'date' : undefined}>
                             <td className="excel-bold-col" style={{ color: isCurrent ? '#a78bfa' : 'var(--md-sys-color-on-surface)' }}>{row.month}</td>
                             <td>
                               <span className="excel-cell-val">{formatMoney(row.start)}</span>
@@ -1914,13 +1913,14 @@ export function AccountPage({
                                 <FinanceMoneyCellInput
                                   value={row.credit}
                                   formatValue={formatMoney}
-                                  onValueChange={(val) => updateCell(m, 'credit', val)}
+                                  onValueChange={(val) => updateCell(month, 'credit', val)}
                                   focusId={`interest-${m}`}
                                   nextFocusId={
                                     m < computedRecords.length - 1 ? `interest-${m + 1}` : undefined
                                   }
                                   fillDownLabel={`Auto-populate Interest from ${row.month} down`}
-                                  onFillDown={(val) => fillDownCell(m, 'credit', val)}
+                                  onFillDown={(val) => updateCell(month, 'credit', val, true)}
+                                  disabled={isRowReadOnly}
                                 />
                               ) : (
                                 <span className="excel-cell-val excel-bold-col" style={{ color: '#34d399' }}>
@@ -1934,7 +1934,7 @@ export function AccountPage({
                                   aria-label={`Additional Income ${row.month}`}
                                   value={row.additionalIncome}
                                   formatValue={formatMoney}
-                                  onValueChange={(val) => updateCell(m, 'additionalIncome', val)}
+                                  onValueChange={(val) => updateCell(month, 'additionalIncome', val)}
                                   focusId={`additional-income-${m}`}
                                   nextFocusId={
                                     m < computedRecords.length - 1
@@ -1942,7 +1942,8 @@ export function AccountPage({
                                       : undefined
                                   }
                                   fillDownLabel={`Auto-populate Additional Income from ${row.month} down`}
-                                  onFillDown={(val) => fillDownCell(m, 'additionalIncome', val)}
+                                  onFillDown={(val) => updateCell(month, 'additionalIncome', val, true)}
+                                  disabled={isRowReadOnly}
                                 />
                               </td>
                             ) : null}
@@ -1951,13 +1952,14 @@ export function AccountPage({
                                 <FinanceMoneyCellInput
                                   value={row.outflows[col.id] || 0}
                                   formatValue={formatMoney}
-                                  onValueChange={(val) => updateOutflowCell(m, col.id, val)}
+                                  onValueChange={(val) => updateOutflowCell(month, col.id, val)}
                                   focusId={`outflow-${col.id}-${m}`}
                                   nextFocusId={
                                     m < computedRecords.length - 1 ? `outflow-${col.id}-${m + 1}` : undefined
                                   }
                                   fillDownLabel={`Auto-populate ${col.name} from ${row.month} down`}
-                                  onFillDown={(val) => fillDownOutflowCell(m, col.id, val)}
+                                  onFillDown={(val) => updateOutflowCell(month, col.id, val, true)}
+                                  disabled={isRowReadOnly}
                                 />
                               </td>
                             ))}
@@ -1975,11 +1977,12 @@ export function AccountPage({
                               <FinanceMoneyCellInput
                                 value={row.invest}
                                 formatValue={formatMoney}
-                                onValueChange={(val) => updateCell(m, 'invest', val)}
+                                onValueChange={(val) => updateCell(month, 'invest', val)}
                                 focusId={`invest-${m}`}
                                 nextFocusId={m < computedRecords.length - 1 ? `invest-${m + 1}` : undefined}
                                 fillDownLabel={`Auto-populate Invest from ${row.month} down`}
-                                onFillDown={(val) => fillDownCell(m, 'invest', val)}
+                                onFillDown={(val) => updateCell(month, 'invest', val, true)}
+                                disabled={isRowReadOnly}
                               />
                             </td>
                             {!isSavingsLedger ? (
@@ -1987,12 +1990,12 @@ export function AccountPage({
                                 <FinanceMoneyCellInput
                                   value={row.savings}
                                   formatValue={formatMoney}
-                                  onValueChange={(val) => updateCell(m, 'savings', val)}
+                                  onValueChange={(val) => updateCell(month, 'savings', val)}
                                   focusId={`savings-${m}`}
                                   nextFocusId={m < computedRecords.length - 1 ? `savings-${m + 1}` : undefined}
                                   fillDownLabel={`Auto-populate Savings from ${row.month} down`}
-                                  onFillDown={(val) => fillDownCell(m, 'savings', val)}
-                                  disabled={draftAccount?.type === 'Checking' && !draftAccount?.savingsAccountId}
+                                  onFillDown={(val) => updateCell(month, 'savings', val, true)}
+                                  disabled={isRowReadOnly || !draftAccount.savingsAccountId}
                                 />
                               </td>
                             ) : null}

@@ -1,4 +1,5 @@
 import type { Account } from './account';
+import { recordMonthCode } from './bankProjectionPeriod';
 
 export const minimumAmountError = 'Enter an amount from $0 to $999,999,999.99 with no more than two decimal places, or leave blank.';
 
@@ -59,7 +60,9 @@ export function currentMinimumBalance(
 ): number | undefined {
   const month = months.find((item) => item.dateCode === monthCode);
   if (!month || account.startDate.slice(0, 7) > monthCode ||
-      !account.monthlyRecords.some((record) => record.month === month.name)) return undefined;
+      !account.monthlyRecords.some((record) => record.month === month.name || recordMonthCode(record.month) === monthCode)) {
+    return undefined;
+  }
   const amount = records.find((record) => record.month === month.name)?.net;
   return amount !== undefined && Number.isFinite(amount) ? amount : undefined;
 }
