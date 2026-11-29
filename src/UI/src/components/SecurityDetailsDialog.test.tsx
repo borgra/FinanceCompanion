@@ -24,7 +24,10 @@ const securityWithPayments = { ...security, payoutDetails: [
 ] };
 
 describe('SecurityDetailsDialog', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
   it.each([
     ['latest_close', 'Latest closing price'],
     ['delayed_quote', 'Delayed quote'],
@@ -246,6 +249,20 @@ describe('SecurityDetailsDialog', () => {
     expect(within(distributions).getByText('seasonal median v1')).toBeInTheDocument();
     expect(within(distributions).getByText(/not a confidence interval/)).toBeInTheDocument();
     expect(within(distributions).getByText('Limited source coverage.')).toBeInTheDocument();
+  });
+
+  it('shows future manual payments as announced before their ex-date', () => {
+    vi.setSystemTime(new Date('2026-11-29T17:00:00Z'));
+    render(<SecurityDetailsDialog security={{ ...security, payoutDetails: [
+      { exDividendDate: '2026-11-28', amount: 1, mode: 'manual' },
+      { exDividendDate: '2026-11-30', amount: 2, mode: 'manual' },
+      { exDividendDate: '2027-01-05', amount: 3, mode: 'manual', status: 'completed' },
+    ] }} onClose={vi.fn()} onSaveCorporateActions={vi.fn()} onSaveDividendSettings={vi.fn()} />);
+
+    const distributions = screen.getByRole('region', { name: 'Distributions' });
+    expect(within(distributions).getByText('2026-11-28 · Actual · $1.00 USD per share')).toBeInTheDocument();
+    expect(within(distributions).getByText('2026-11-30 · Announced · $2.00 USD per share')).toBeInTheDocument();
+    expect(within(distributions).getByText('2027-01-05 · Announced · $3.00 USD per share')).toBeInTheDocument();
   });
 
   it('does not render unsafe source links and gives unavailable distributions an empty state', () => {

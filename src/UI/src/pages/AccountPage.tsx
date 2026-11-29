@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  currentMinimumBalance, localMonthCode, minimumAmountError, minimumPercentage,
+  currentMinimumBalance, minimumAmountError, minimumPercentage,
   moneyCents, parseMinimumAmount, sumMoney, totalAccountMinimum,
 } from '../domain/accountMinimum';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
@@ -13,6 +13,8 @@ import {
   FinanceTable,
   FinanceTableHeaderCell,
 } from '../components/FinanceTable';
+import { ProjectionPeriodControls } from '../components/ProjectionPeriodControls';
+import { useLocalProjectionMonth } from '../hooks/useLocalProjectionMonth';
 import {
   type Account,
   type AccountDraft,
@@ -20,10 +22,11 @@ import {
   emptyAccountDraft,
   toAccountDraft,
 } from '../domain/account';
+import { emptyProjectionRecord, updateProjectionRecords } from '../domain/bankProjectionPeriod';
 import {
-  type ProjectionMonth, calendarStart, emptyProjectionRecord, formatProjectionMonth, monthDistance,
-  projectionMonth, projectionMonthsFrom, recordMonthCode, updateProjectionRecords, yearOf,
-} from '../domain/bankProjectionPeriod';
+  type ProjectionMode, type ProjectionMonth, calendarStart, createProjectionPeriod, formatProjectionMonth,
+  monthDistance, projectionMonth, projectionMonthsFrom, recordMonthCode, yearOf,
+} from '../domain/projectionPeriod';
 
 type AccountPageProps = {
   incomeRepository: IncomeSourceRepository;
@@ -220,10 +223,10 @@ export function AccountPage({
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | undefined>();
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [currentMonthCode, setCurrentMonthCode] = useState(localMonthCode);
+  const { currentMonthCode, refreshCurrentMonth } = useLocalProjectionMonth();
 
   const [viewMode, setViewMode] = useState<'aggregate' | 'account'>(defaultViewMode);
-  const [isRolling, setIsRolling] = useState(false);
+  const [periodMode, setPeriodMode] = useState<ProjectionMode>('calendar');
   const [selectedYear, setSelectedYear] = useState<number>();
   const currentYear = yearOf(currentMonthCode);
   const calendarYear = viewMode === 'account' ? selectedYear ?? currentYear : currentYear;
@@ -238,17 +241,6 @@ export function AccountPage({
   useEffect(() => {
     // Retire the legacy setting without consuming or distributing its value.
     try { localStorage.removeItem('finance-companion-emergency-threshold'); } catch { /* Storage may be disabled. */ }
-    const refreshMonth = () => setCurrentMonthCode(localMonthCode());
-    const timer = window.setInterval(refreshMonth, 30_000);
-    window.addEventListener('focus', refreshMonth);
-    window.addEventListener('pageshow', refreshMonth);
-    document.addEventListener('visibilitychange', refreshMonth);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', refreshMonth);
-      window.removeEventListener('pageshow', refreshMonth);
-      document.removeEventListener('visibilitychange', refreshMonth);
-    };
   }, []);
 
   // Draft editing states
@@ -381,12 +373,13 @@ export function AccountPage({
     setSelectedBudgetSubCategoryId('');
   };
 
-  const firstVisibleMonth = isRolling ? projectionMonth(currentMonthCode, -6).dateCode : calendarStart(calendarYear);
-  const projectionMonths = useMemo(() => projectionMonthsFrom(firstVisibleMonth), [firstVisibleMonth]);
+  const period = useMemo(
+    () => createProjectionPeriod(currentMonthCode, calendarYear, periodMode),
+    [currentMonthCode, calendarYear, periodMode],
+  );
+  const { months: projectionMonths, label: periodLabel } = period;
+  const firstVisibleMonth = projectionMonths[0].dateCode;
   const lastVisibleMonth = projectionMonths[projectionMonths.length - 1];
-  const periodLabel = isRolling
-    ? `Rolling year · ${formatProjectionMonth(projectionMonths[0])}–${formatProjectionMonth(lastVisibleMonth)}`
-    : `Calendar year ${calendarYear}`;
   const firstComputedMonth = firstVisibleMonth < currentMonthCode ? firstVisibleMonth : currentMonthCode;
   const lastComputedMonth = lastVisibleMonth.dateCode > currentMonthCode ? lastVisibleMonth.dateCode : currentMonthCode;
 
@@ -959,14 +952,14 @@ export function AccountPage({
       ) : null}
 
       {/* View Mode Toggle */}
-      <section className="toolbar bank-view-toolbar" aria-label="Bank Management views and timeframe">
+      <section className="toolbar projection-toolbar bank-view-toolbar" aria-label="Bank Management views and timeframe">
         <div className="filter-tabs" role="tablist" aria-label="Bank Management views">
           <button
             aria-selected={viewMode === 'aggregate'}
             className="filter-tab"
             role="tab"
             type="button"
-            onClick={() => { setCurrentMonthCode(localMonthCode()); setViewMode('aggregate'); }}
+            onClick={() => { refreshCurrentMonth(); setViewMode('aggregate'); }}
           >
             Bank Dashboard
           </button>
@@ -975,52 +968,20 @@ export function AccountPage({
             className="filter-tab"
             role="tab"
             type="button"
-            onClick={() => { setCurrentMonthCode(localMonthCode()); setViewMode('account'); }}
+            onClick={() => { refreshCurrentMonth(); setViewMode('account'); }}
           >
             Single Account View
           </button>
         </div>
-        <div className="bank-timeframe-controls">
-          {viewMode === 'account' && !isRolling ? (
-            <div className="bank-year-navigation" role="group" aria-label="Calendar year">
-              <button
-                className="secondary-action"
-                type="button"
-                aria-label="Previous year"
-                disabled={calendarYear <= 1}
-                onClick={() => setSelectedYear(calendarYear - 1)}
-              >
-                <span className="material-symbols-outlined" aria-hidden="true">chevron_left</span>
-              </button>
-              <span>{calendarYear}</span>
-              <button
-                className="secondary-action"
-                type="button"
-                aria-label="Next year"
-                disabled={calendarYear >= 9999}
-                onClick={() => setSelectedYear(calendarYear + 1)}
-              >
-                <span className="material-symbols-outlined" aria-hidden="true">chevron_right</span>
-              </button>
-            </div>
-          ) : null}
-          <button
-            className="bank-period-switch"
-            type="button"
-            role="switch"
-            aria-label="Rolling year"
-            aria-checked={isRolling}
-            onClick={() => {
-              setCurrentMonthCode(localMonthCode());
-              setHoveredMonth(null);
-              setIsRolling((previous) => !previous);
-            }}
-          >
-            <span aria-hidden="true">Calendar</span>
-            <span className="bank-period-switch-track" aria-hidden="true" />
-            <span aria-hidden="true">Rolling</span>
-          </button>
-        </div>
+        <ProjectionPeriodControls
+          period={period}
+          onCalendarYearChange={viewMode === 'account' ? setSelectedYear : undefined}
+          onToggle={() => {
+            refreshCurrentMonth();
+            setHoveredMonth(null);
+            setPeriodMode((current) => current === 'calendar' ? 'rolling' : 'calendar');
+          }}
+        />
       </section>
 
       {isLoading ? <p role="status">Loading accounts...</p> : loadError ? null : viewMode === 'aggregate' ? (

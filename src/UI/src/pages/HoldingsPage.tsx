@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SecurityDetailsDialog } from '../components/SecurityDetailsDialog';
 import { ApiError } from '../api/httpClient';
 import {
@@ -12,10 +12,12 @@ import type { Account } from '../domain/account';
 import type { AccountRepository } from '../domain/accountRepository';
 import type { CorporateAction, Holding, HoldingImportRow, PassiveIncomeImportRow, SecurityMetadata } from '../domain/holding';
 import type { HoldingRepository } from '../domain/holdingRepository';
+import type { ProjectionPeriod } from '../domain/projectionPeriod';
 
 type HoldingsPageProps = {
   accountRepository: AccountRepository;
   holdingRepository: HoldingRepository;
+  period?: ProjectionPeriod;
 };
 
 const SECURITY_SEARCH_DELAY_MS = 2000;
@@ -192,7 +194,7 @@ const mergeRefreshedSecurityDetails = (
   });
 };
 
-export function HoldingsPage({ accountRepository, holdingRepository }: HoldingsPageProps) {
+export function HoldingsPage({ accountRepository, holdingRepository, period }: HoldingsPageProps) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [dirtyHoldingIds, setDirtyHoldingIds] = useState<Set<string>>(() => new Set());
@@ -221,6 +223,7 @@ export function HoldingsPage({ accountRepository, holdingRepository }: HoldingsP
   const [isRefreshingAll, setIsRefreshingAll] = useState(false);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [securityDetailsHolding, setSecurityDetailsHolding] = useState<Holding | null>(null);
+  const closeSecurityDetails = useCallback(() => setSecurityDetailsHolding(null), []);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
@@ -781,6 +784,10 @@ export function HoldingsPage({ accountRepository, holdingRepository }: HoldingsP
             </button>
           </div>
           <p>{selectedAccount ? `Viewing holdings in ${selectedAccount.name}.` : 'Manage share quantities by investment account.'}</p>
+          <p id="holdings-snapshot-description">
+            Current holdings snapshot.
+            {period ? ' The Investing timeframe applies to distributions in security details.' : null}
+          </p>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
             <label htmlFor="holdings-account-filter">Account</label>
             <select id="holdings-account-filter" aria-label="Filter holdings by account" value={selectedAccountFilterId} onChange={(event) => { setSelectedAccountFilterId(event.target.value); clearEditingHolding(); }}>
@@ -827,11 +834,11 @@ export function HoldingsPage({ accountRepository, holdingRepository }: HoldingsP
       </div>
 
       {selectedAccount ? (
-        <section className="holdings-value-summary" aria-label={`${selectedAccount.name} account value summary`}>
+        <section className="holdings-value-summary" aria-label={`${selectedAccount.name} account value summary`} aria-describedby="holdings-snapshot-description">
           <div><span>{selectedAccount.name} total</span><strong>{formatPortfolioMoney(selectedAccountValue)}</strong></div>
         </section>
       ) : (
-        <section className="holdings-value-summary" aria-label="Investment value summary">
+        <section className="holdings-value-summary" aria-label="Investment value summary" aria-describedby="holdings-snapshot-description">
           <div><span>Total investments</span><strong>{formatPortfolioMoney(investmentValues.total)}</strong></div>
           <div><span>Taxable</span><strong>{formatPortfolioMoney(investmentValues.taxable)}</strong></div>
           <div><span>Retirement</span><strong>{formatPortfolioMoney(investmentValues.retirement)}</strong></div>
@@ -979,7 +986,18 @@ export function HoldingsPage({ accountRepository, holdingRepository }: HoldingsP
       {error ? <p className="form-error" role="alert">{error}</p> : null}
       {successMessage ? <p className="form-success" role="status">{successMessage}</p> : null}
 
-      {securityDetailsHolding ? <SecurityDetailsDialog key={securityDetailsHolding.id} security={securityDetailsHolding.security} manageDividends={securityDetailsHolding.manageDividends} onClose={() => setSecurityDetailsHolding(null)} onSaveCorporateActions={saveCorporateActions} onSaveDividendSettings={saveDividendSettings} onRemovePayments={holdingRepository.removeHoldingPayments ? removeSecurityPayments : undefined} /> : null}
+      {securityDetailsHolding ? (
+        <SecurityDetailsDialog
+          key={securityDetailsHolding.id}
+          security={securityDetailsHolding.security}
+          manageDividends={securityDetailsHolding.manageDividends}
+          period={period}
+          onClose={closeSecurityDetails}
+          onSaveCorporateActions={saveCorporateActions}
+          onSaveDividendSettings={saveDividendSettings}
+          onRemovePayments={holdingRepository.removeHoldingPayments ? removeSecurityPayments : undefined}
+        />
+      ) : null}
 
       {isAddDialogOpen ? (
         <div className="modal-overlay" onClick={closeAddDialog}>

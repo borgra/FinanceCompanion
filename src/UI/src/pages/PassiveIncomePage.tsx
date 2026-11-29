@@ -2,11 +2,13 @@ import { KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { FinanceTable } from '../components/FinanceTable';
 import type { Holding } from '../domain/holding';
 import type { HoldingRepository } from '../domain/holdingRepository';
+import { createProjectionPeriod, formatProjectionMonth, type ProjectionPeriod } from '../domain/projectionPeriod';
 import { buildAnnualDividendForecast } from '../features/passiveIncome/dividendForecast';
 import { DistributionPaymentsTable } from '../features/passiveIncome/DistributionPaymentsTable';
 import { DistributionResearchPanel } from '../features/passiveIncome/DistributionResearchPanel';
 import {
   buildMonthlyIncome,
+  type DividendMonth,
   distributionMarketDate,
   hasInvalidGrowthRate,
   totalQuantity,
@@ -14,26 +16,35 @@ import {
 
 export { normalizePayoutAmount } from '../features/passiveIncome/dividendSchedule';
 
-type PassiveIncomePageProps = { holdingRepository: HoldingRepository };
+type PassiveIncomePageProps = {
+  holdingRepository: HoldingRepository;
+  period?: ProjectionPeriod;
+};
 type PassiveIncomeTab = 'income' | 'future-forecast';
 
-const quarters = [
-  { label: 'Q1', indexes: [0, 1, 2] },
-  { label: 'Q2', indexes: [3, 4, 5] },
-  { label: 'Q3', indexes: [6, 7, 8] },
-  { label: 'Q4', indexes: [9, 10, 11] },
-];
+function groupMonthsByQuarter(months: DividendMonth[], showYear: boolean) {
+  const quarters = new Map<string, { label: string; months: DividendMonth[] }>();
+  for (const month of months) {
+    const year = month.dateCode.slice(0, 4);
+    const quarter = `Q${Math.ceil(Number(month.dateCode.slice(5, 7)) / 3)}`;
+    const key = `${year}-${quarter}`;
+    const group = quarters.get(key) ?? { label: showYear ? `${quarter} ${year}` : quarter, months: [] };
+    group.months.push(month);
+    quarters.set(key, group);
+  }
+  return [...quarters];
+}
 
-export function PassiveIncomePage({ holdingRepository }: PassiveIncomePageProps) {
-  const today = useMemo(() => new Date(), []);
-  const todayKey = distributionMarketDate(today);
-  const currentYear = Number(todayKey.slice(0, 4));
+export function PassiveIncomePage({ holdingRepository, period }: PassiveIncomePageProps) {
+  const todayKey = distributionMarketDate();
+  const marketMonth = todayKey.slice(0, 7);
+  const currentYear = Number(marketMonth.slice(0, 4));
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<PassiveIncomeTab>('income');
   const [selectedYear, setSelectedYear] = useState(currentYear);
-  const [expandedMonths, setExpandedMonths] = useState<Set<number>>(() => new Set());
+  const [expandedMonths, setExpandedMonths] = useState<Set<string>>(() => new Set());
   const [targetYearDraft, setTargetYearDraft] = useState(String(Math.max(2040, currentYear)));
   const [currencyDraft, setCurrencyDraft] = useState('USD');
   const [loadVersion, setLoadVersion] = useState(0);
@@ -60,14 +71,22 @@ export function PassiveIncomePage({ holdingRepository }: PassiveIncomePageProps)
   const visibleHoldings = useMemo(() => holdings.map((holding) => ({ ...holding, security: { ...holding.security, payoutDetails: (holding.security.payoutDetails ?? []).filter((payout) => (payout.currency || holding.security.currency) === currency) } })).filter((holding) => holding.security.payoutDetails.length > 0), [holdings, currency]);
   const money = (value: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(value);
 
-  const months = useMemo(
-    () => buildMonthlyIncome(visibleHoldings, selectedYear, currentYear, todayKey),
-    [visibleHoldings, selectedYear, currentYear, todayKey],
+  const incomePeriod = useMemo(
+    () => period ?? createProjectionPeriod(marketMonth, selectedYear),
+    [marketMonth, period, selectedYear],
   );
+  const isRolling = incomePeriod.mode === 'rolling';
+  const incomePeriodName = isRolling ? incomePeriod.label : String(incomePeriod.calendarYear);
+  const months = useMemo(
+    () => buildMonthlyIncome(visibleHoldings, incomePeriod.months, currentYear, todayKey),
+    [visibleHoldings, incomePeriod.months, currentYear, todayKey],
+  );
+  const quarters = groupMonthsByQuarter(months, isRolling);
+  const monthLabel = (month: DividendMonth) => isRolling ? formatProjectionMonth(month) : month.name.slice(0, 3);
   const payments = months.flatMap((month) => month.payments);
   const totals = (kind: 'actual' | 'announced' | 'projected') => payments.filter((payment) => payment.kind === kind).reduce((sum, payment) => sum + payment.amount, 0);
-  const annualTotal = months.reduce((sum, month) => sum + month.total, 0);
-  const monthlyAverage = annualTotal / 12;
+  const periodTotal = months.reduce((sum, month) => sum + month.total, 0);
+  const monthlyAverage = periodTotal / months.length;
   const maxMonthTotal = Math.max(...months.map((month) => month.total), 0);
   const targetYear = Number(targetYearDraft);
   const targetYearError = targetYearDraft.trim() === '' || !Number.isInteger(targetYear) || targetYear < currentYear
@@ -94,9 +113,9 @@ export function PassiveIncomePage({ holdingRepository }: PassiveIncomePageProps)
     selectTab(nextTab);
     tabRefs.current[nextIndex]?.focus();
   };
-  const toggleMonth = (index: number) => setExpandedMonths((current) => {
+  const toggleMonth = (dateCode: string) => setExpandedMonths((current) => {
     const next = new Set(current);
-    if (next.has(index)) next.delete(index); else next.add(index);
+    if (next.has(dateCode)) next.delete(dateCode); else next.add(dateCode);
     return next;
   });
 
@@ -134,53 +153,99 @@ export function PassiveIncomePage({ holdingRepository }: PassiveIncomePageProps)
 
       {activeTab === 'income' ? (
         <div id="passive-income-panel-income" role="tabpanel" aria-labelledby="passive-income-tab-income">
-          <div className="passive-income-year-control" aria-label="Dividend income year">
+          {!period ? <div className="passive-income-year-control" aria-label="Dividend income year">
             <label className="field">Distribution year<select value={selectedYear} onChange={(event) => { setSelectedYear(Number(event.target.value)); setExpandedMonths(new Set()); }}>
               <option value={currentYear}>{currentYear} · Current year (Actual + forecast)</option>
               <option value={currentYear - 1}>{currentYear - 1} · Previous year (Actual)</option>
               <option value={currentYear + 1}>{currentYear + 1} · Next year (Forecast)</option>
             </select></label>
-          </div>
+          </div> : null}
 
+          <p className="status-copy" aria-live="polite">{incomePeriod.label}</p>
           <div className="passive-income-summary-grid">
-            <div className="passive-income-summary-card"><span>Annual Dividend Income</span><strong>{payments.length ? money(annualTotal) : 'Unavailable'}</strong><small>Actual: {money(totals('actual'))} · Announced: {money(totals('announced'))} · Projected: {money(totals('projected'))}</small></div>
+            <div className="passive-income-summary-card"><span>{isRolling ? '12-Month Dividend Income' : 'Annual Dividend Income'}</span><strong>{payments.length ? money(periodTotal) : 'Unavailable'}</strong><small>Actual: {money(totals('actual'))} · Announced: {money(totals('announced'))} · Projected: {money(totals('projected'))}</small></div>
             <div className="passive-income-summary-card"><span>Average Monthly Dividend Income</span><strong>{payments.length ? money(monthlyAverage) : 'Unavailable'}</strong><small>Based on available distribution records · {currency}</small></div>
           </div>
-          {!payments.length ? <p className="status-copy" role="status">No distribution amounts are available for {selectedYear}. Refresh distribution data to check coverage. Missing history or forecasts are unavailable.</p> : null}
+          {!payments.length ? <p className="status-copy" role="status">No distribution amounts are available for this period. Refresh distribution data to check coverage.</p> : null}
 
           <section className="passive-income-chart-section" aria-labelledby="passive-income-chart-heading">
-            <div className="passive-income-section-heading"><h3 id="passive-income-chart-heading">Monthly Income</h3><span>{selectedYear < currentYear ? 'Actual distributions' : 'Actual, announced, and projected distributions'} for {selectedYear} · grouped by ex-date</span></div>
-            <div className="passive-income-chart" role="group" aria-label={`${selectedYear} dividend income by month`}>
+            <div className="passive-income-section-heading">
+              <h3 id="passive-income-chart-heading">Monthly Income</h3>
+              <span>{incomePeriod.label} · grouped by ex-date</span>
+            </div>
+            <div className="passive-income-chart" role="group" aria-label={`${incomePeriodName} dividend income by month`}>
               <div className="passive-income-y-axis"><span>{money(maxMonthTotal)}</span><span>{money(maxMonthTotal / 2)}</span><span>{money(0)}</span></div>
               <div className="passive-income-bars">{months.map((month) => {
-                const height = maxMonthTotal > 0 ? Math.max(month.total / maxMonthTotal * 100, 3) : 0;
-                return <button className={`passive-income-bar-item${month.isEstimate ? ' passive-income-estimate' : ''}`} key={month.label} type="button" onClick={() => toggleMonth(month.index)} aria-label={`${month.label}, ${money(month.total)}${month.isEstimate ? ', includes forecast' : ''}`} aria-expanded={expandedMonths.has(month.index)} aria-controls={`passive-income-month-${month.index}`}><span className="passive-income-bar-track" aria-hidden="true"><span className="passive-income-bar" style={{ height: `${height}%` }} /></span><strong>{money(month.total)}</strong><span>{month.label}</span></button>;
+                const label = monthLabel(month);
+                const amount = month.payments.length ? money(month.total) : undefined;
+                const height = month.total > 0 ? Math.max(month.total / maxMonthTotal * 100, 3) : 0;
+                return (
+                  <button
+                    className={`passive-income-bar-item${month.isEstimate ? ' passive-income-estimate' : ''}`}
+                    key={month.dateCode}
+                    type="button"
+                    onClick={() => toggleMonth(month.dateCode)}
+                    aria-label={`${label}, ${amount ?? 'amount unavailable'}${month.isEstimate ? ', includes forecast' : ''}`}
+                    aria-current={month.dateCode === incomePeriod.currentMonthCode ? 'date' : undefined}
+                    aria-expanded={expandedMonths.has(month.dateCode)}
+                    aria-controls={`passive-income-month-${month.dateCode}`}
+                  >
+                    <span className="passive-income-bar-track" aria-hidden="true"><span className="passive-income-bar" style={{ height: `${height}%` }} /></span>
+                    <strong>{amount ?? '—'}</strong><span>{label}</span>
+                  </button>
+                );
               })}</div>
             </div>
           </section>
 
-          <section className="passive-income-quarters" aria-label={`${selectedYear} dividend income months`}>
-            {quarters.map((quarter) => <section className="passive-income-quarter" aria-labelledby={`passive-income-${quarter.label}`} key={quarter.label}>
-              <h3 id={`passive-income-${quarter.label}`}>{quarter.label}</h3>
-              <div className="passive-income-quarter-months">{quarter.indexes.map((monthIndex) => {
-                const month = months[monthIndex];
-                const expanded = expandedMonths.has(month.index);
-                const countLabel = month.payments.length === 1 ? '1 payment' : `${month.payments.length} payments`;
-                const kinds = [...new Set(month.payments.map((payment) => payment.kind))].join(', ');
-                return <article className={`passive-income-month${month.isEstimate ? ' passive-income-estimate' : ''}${expanded ? ' passive-income-month-expanded' : ''}`} key={month.label}>
-                  <button className="passive-income-month-toggle" type="button" onClick={() => toggleMonth(month.index)} aria-label={`${month.label}, ${countLabel}, ${money(month.total)}${kinds ? `, ${kinds}` : ''}`} aria-expanded={expanded} aria-controls={`passive-income-month-${month.index}`}>
-                    <span className="passive-income-month-name">{month.label}</span><strong>{money(month.total)}</strong><span className="passive-income-month-count">{countLabel}{month.isEstimate ? ' · estimated' : ''}</span>
-                  </button>
-                  <div className="passive-income-month-panel" id={`passive-income-month-${month.index}`} hidden={!expanded}>{expanded ? month.payments.length === 0 ? <p>No distributions are available for {month.label}.</p> : <DistributionPaymentsTable payments={month.payments} month={month.label} /> : null}</div>
-                </article>;
-              })}</div>
-            </section>)}
+          <section className="passive-income-quarters" aria-label={`${incomePeriodName} dividend income months`}>
+            {quarters.map(([key, quarter]) => (
+              <section className="passive-income-quarter" aria-labelledby={`passive-income-${key}`} key={key}>
+                <h3 id={`passive-income-${key}`}>{quarter.label}</h3>
+                <div className="passive-income-quarter-months">{quarter.months.map((month) => {
+                  const label = monthLabel(month);
+                  const expanded = expandedMonths.has(month.dateCode);
+                  const countLabel = month.payments.length === 1 ? '1 payment' : `${month.payments.length} payments`;
+                  const kinds = [...new Set(month.payments.map((payment) => payment.kind))].join(', ');
+                  const amount = month.payments.length ? money(month.total) : undefined;
+                  return (
+                    <article className={`passive-income-month${month.isEstimate ? ' passive-income-estimate' : ''}${expanded ? ' passive-income-month-expanded' : ''}`} key={month.dateCode}>
+                      <button
+                        className="passive-income-month-toggle"
+                        type="button"
+                        onClick={() => toggleMonth(month.dateCode)}
+                        aria-label={`${label}, ${countLabel}, ${amount ?? 'amount unavailable'}${kinds ? `, ${kinds}` : ''}`}
+                        aria-expanded={expanded}
+                        aria-controls={`passive-income-month-${month.dateCode}`}
+                      >
+                        <span className="passive-income-month-name">{label}</span><strong>{amount ?? '—'}</strong><span className="passive-income-month-count">{countLabel}{month.isEstimate ? ' · estimated' : ''}</span>
+                      </button>
+                      <div className="passive-income-month-panel" id={`passive-income-month-${month.dateCode}`} hidden={!expanded}>
+                        {expanded && (month.payments.length === 0
+                          ? <p>No distributions are available for {label}.</p>
+                          : <DistributionPaymentsTable payments={month.payments} month={label} />)}
+                      </div>
+                    </article>
+                  );
+                })}</div>
+              </section>
+            ))}
           </section>
         </div>
       ) : (
         <div id="passive-income-panel-future-forecast" role="tabpanel" aria-labelledby="passive-income-tab-future-forecast">
           <section className="future-dividend-forecast" aria-labelledby="future-dividend-heading">
-            <div className="passive-income-section-heading"><div><h3 id="future-dividend-heading">Future Dividend Earnings</h3><span>Annual compound growth using each security's saved dividend growth rate.</span></div><label className="field" htmlFor="future-dividend-target-year"><span>Forecast through year</span><input id="future-dividend-target-year" type="number" min={currentYear} step="1" value={targetYearDraft} aria-invalid={Boolean(targetYearError)} aria-describedby={targetYearError ? 'future-dividend-year-error' : undefined} onChange={(event) => setTargetYearDraft(event.target.value)} /></label></div>
+            <div className="passive-income-section-heading">
+              <div>
+                <h3 id="future-dividend-heading">Future Dividend Earnings</h3>
+                <span>Annual forecast starting in {currentYear} using each security's saved dividend growth rate.</span>
+                {period ? <p className="status-copy">Calendar and Rolling apply to the Income view. Use Forecast through year to set this chart's range.</p> : null}
+              </div>
+              <label className="field" htmlFor="future-dividend-target-year">
+                <span>Forecast through year</span>
+                <input id="future-dividend-target-year" type="number" min={currentYear} step="1" value={targetYearDraft} aria-invalid={Boolean(targetYearError)} aria-describedby={targetYearError ? 'future-dividend-year-error' : undefined} onChange={(event) => setTargetYearDraft(event.target.value)} />
+              </label>
+            </div>
             {targetYearError ? <p id="future-dividend-year-error" className="form-error" role="alert">{targetYearError}</p> : null}
             {missingGrowthSymbols.length ? <p className="status-copy">Using 0% growth for securities without a saved rate: {missingGrowthSymbols.join(', ')}.</p> : null}
             {invalidGrowthSymbols.length ? <p className="form-error" role="alert">Cannot calculate a forecast because these securities have an invalid saved growth rate below -100%: {invalidGrowthSymbols.join(', ')}.</p> : null}

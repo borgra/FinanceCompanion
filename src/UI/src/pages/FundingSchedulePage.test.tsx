@@ -1,10 +1,11 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultMonthlyRecords, type Account } from '../domain/account';
 import { createMockAccountRepository } from '../domain/accountRepository';
 import type { IncomeSource } from '../domain/incomeSource';
 import { createMockIncomeSourceRepository } from '../domain/incomeSourceRepository';
+import { createProjectionPeriod } from '../domain/projectionPeriod';
 import { FundingSchedulePage } from './FundingSchedulePage';
 
 const account = (overrides: Partial<Account>): Account => ({
@@ -42,6 +43,7 @@ const incomeSource = (overrides: Partial<IncomeSource> = {}): IncomeSource => ({
 });
 
 describe('FundingSchedulePage', () => {
+  beforeEach(() => vi.setSystemTime(new Date(2026, 10, 29, 12)));
   afterEach(() => vi.useRealTimers());
 
   it('creates and deletes investment accounts from the investing workflow', async () => {
@@ -382,7 +384,7 @@ describe('FundingSchedulePage', () => {
     expect(screen.queryByRole('combobox', { name: /investment account type/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/brokerage/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/manage holdings/i)).not.toBeInTheDocument();
-    expect(screen.queryByLabelText(/start month/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/start month/i)).toHaveValue('2026-01');
 
     await userEvent.click(screen.getByRole('button', { name: /create account/i }));
     expect(screen.getByRole('alert')).toHaveTextContent('starting balance');
@@ -412,5 +414,139 @@ describe('FundingSchedulePage', () => {
     expect(saved.manageHoldings).toBe(false);
     expect(saved.investmentBrokerage).toBeUndefined();
     expect(saved.monthlyRecords[0].invest).toBe(100);
+  });
+
+  it('fills through the rolling window with each month’s funding budget and keeps offscreen records', async () => {
+    const previous = defaultMonthlyRecords()[0];
+    const checking = account({
+      id: 'checking',
+      monthlyRecords: [
+        { ...previous, invest: 999 },
+        { ...previous, month: 'Dec-26', invest: 500 },
+        { ...previous, month: 'Jan-27', invest: 200 },
+        { ...previous, month: 'Feb-27', invest: 400 },
+      ],
+    });
+    const brokerage = account({
+      id: 'brokerage',
+      name: 'Brokerage',
+      type: 'Investment',
+      investmentAccountType: 'Taxable',
+      monthlyRecords: [
+        { ...previous, invest: 77 },
+        { ...previous, month: 'May-27', invest: 275 },
+      ],
+    });
+    const repository = createMockAccountRepository({ initialAccounts: [checking, brokerage] });
+    const incomeRepository = createMockIncomeSourceRepository({ initialSources: [] });
+    const page = (year: number, mode: 'calendar' | 'rolling' = 'calendar') => (
+      <FundingSchedulePage accountRepository={repository} incomeRepository={incomeRepository}
+        period={createProjectionPeriod('2026-11', year, mode)} />
+    );
+    const { rerender } = render(page(2026));
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText('Brokerage Dec-26 allocation'), '350');
+
+    rerender(page(2026, 'rolling'));
+    const table = screen.getByRole('table', { name: 'After-Tax Accounts funding schedule' });
+    expect(table).toHaveAccessibleDescription('Rolling year · May 2026–Apr 2027');
+    expect(within(table).getAllByRole('rowheader').map((month) => month.textContent)).toEqual([
+      'May-26', 'Jun-26', 'Jul-26', 'Aug-26', 'Sep-26', 'Oct-26',
+      'Nov-26', 'Dec-26', 'Jan-27', 'Feb-27', 'Mar-27', 'Apr-27',
+    ]);
+    expect(table.querySelector('[aria-current="date"]')).toHaveTextContent('Nov-26');
+    await user.click(screen.getByLabelText('Brokerage Dec-26 allocation'));
+    await user.click(screen.getByRole('button', { name: /auto-populate brokerage from dec-26 down/i }));
+
+    rerender(page(2027));
+    expect(screen.getByRole('table')).toHaveAccessibleDescription('Calendar year 2027');
+    expect(screen.queryByText(/Current Contributions:/)).not.toBeInTheDocument();
+    expect(screen.getByText('Planned Contributions: $825.00')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /save changes/i })).toBeEnabled());
+
+    await user.click(screen.getByRole('button', { name: 'Edit Brokerage' }));
+    const accountName = screen.getByLabelText('Account Name');
+    await user.clear(accountName);
+    await user.type(accountName, 'Updated Brokerage');
+    await user.click(screen.getByRole('button', { name: /save account/i }));
+    await screen.findByRole('button', { name: 'Edit Updated Brokerage' });
+
+    const saved = (await repository.listAccounts()).find(({ id }) => id === 'brokerage');
+    const allocations = Object.fromEntries(saved?.monthlyRecords.map((record) => [record.month, record.invest]) ?? []);
+    expect(allocations).toEqual({
+      'Jan-26': 77, 'Dec-26': 350, 'Jan-27': 200, 'Feb-27': 350, 'Mar-27': 0, 'Apr-27': 0, 'May-27': 275,
+    });
+  });
+
+  it('uses the opening month and dated employer pay for contributions and income percentages', async () => {
+    const payroll = account({
+      id: 'payroll',
+      name: 'Company 401k',
+      type: 'Investment',
+      investmentAccountType: '401k',
+      startDate: '2026-06-01',
+      yearlyContribution: 12000,
+      employerIncomeSourceId: 'income-source-primary',
+      employerMatchRatePercent: 50,
+      employerMatchCapPercent: 6,
+      employerMatchStartDate: '2026-12-01',
+    });
+    const accountRepository = createMockAccountRepository({ initialAccounts: [payroll] });
+    const incomeRepository = createMockIncomeSourceRepository({
+      initialSources: [incomeSource({
+        periods: [
+          { id: 'prior', startDate: '2025-01-01', endDate: '2026-12-31', yearlyGrossAmount: 80000, netPercentage: 75 },
+          { id: 'next', startDate: '2027-01-01', yearlyGrossAmount: 120000, netPercentage: 75 },
+        ],
+      })],
+    });
+    render(<FundingSchedulePage accountRepository={accountRepository} incomeRepository={incomeRepository}
+      period={createProjectionPeriod('2026-11', 2026, 'rolling')} />);
+    await userEvent.click(await screen.findByRole('tab', { name: 'Before-Tax Accounts' }));
+
+    const monthCells = (month: string) => within(screen.getByRole('rowheader', { name: month }).closest('tr')!)
+      .getAllByRole('cell').map((cell) => cell.textContent?.trim());
+    expect(monthCells('May-26')[0]).toMatch(/\$\s+-/);
+    expect(monthCells('Nov-26').slice(0, 2)).toEqual(['$1,000.00', '$   -']);
+    expect(monthCells('Dec-26').slice(0, 2)).toEqual(['$1,000.00', '$200.00']);
+    expect(monthCells('Jan-27').slice(0, 2)).toEqual(['$1,000.00', '$300.00']);
+    expect(screen.getByText('Current Contributions: $6,000.00')).toBeInTheDocument();
+    expect(screen.getByText('Planned Contributions: $12,400.00')).toBeInTheDocument();
+    expect(screen.getByLabelText('Funding schedule summary')).toHaveTextContent('13.3% gross');
+  });
+
+  it('carries pension growth and dated special contributions into the selected year', async () => {
+    const previous = defaultMonthlyRecords()[0];
+    const accountRepository = createMockAccountRepository({
+      initialAccounts: [account({
+        id: 'pension',
+        name: 'City Pension',
+        type: 'Investment',
+        investmentAccountType: 'Pension',
+        startDate: '2026-12-01',
+        startingBalance: 10000,
+        yieldRate: 12,
+        monthlyRecords: [
+          { ...previous, month: 'Dec-26', invest: 100 },
+          { ...previous, month: 'Jan-27', invest: 300 },
+        ],
+      })],
+    });
+    const incomeRepository = createMockIncomeSourceRepository({ initialSources: [] });
+    const page = (year: number, mode: 'calendar' | 'rolling') => (
+      <FundingSchedulePage accountRepository={accountRepository} incomeRepository={incomeRepository}
+        period={createProjectionPeriod('2026-11', year, mode)} />
+    );
+    const { rerender } = render(page(2026, 'rolling'));
+    await userEvent.click(await screen.findByRole('tab', { name: 'Pension' }));
+    expect(screen.getByLabelText('City Pension Nov-26 contribution')).toBeDisabled();
+
+    rerender(page(2027, 'calendar'));
+    const january = screen.getByRole('rowheader', { name: 'Jan-27' }).closest('tr')!;
+    const cells = within(january).getAllByRole('cell');
+    expect(cells[0]).toHaveTextContent('$10,200.00');
+    expect(cells[1]).toHaveTextContent('$102.00');
+    expect(cells[3]).toHaveTextContent('$10,602.00');
   });
 });

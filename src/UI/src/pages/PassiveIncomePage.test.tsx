@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Holding } from '../domain/holding';
 import { createMockHoldingRepository } from '../domain/holdingRepository';
+import { createProjectionPeriod } from '../domain/projectionPeriod';
 import { PassiveIncomePage } from './PassiveIncomePage';
 import { ApiError } from '../api/httpClient';
 
@@ -36,6 +37,49 @@ describe('PassiveIncomePage', () => {
     expect(within(monthRegion).getAllByRole('button')).toHaveLength(12);
     expect(within(monthRegion).getByRole('button', { name: /Feb, 1 payment, \$11\.00, actual/i })).toBeInTheDocument();
     expect(screen.getByRole('group', { name: `${currentYear} dividend income by month` })).toBeInTheDocument();
+  });
+
+  it('uses the shared rolling period for chart totals and calendar quarters across years', async () => {
+    vi.setSystemTime(new Date('2026-11-15T12:00:00'));
+    const user = userEvent.setup();
+    const repository = createMockHoldingRepository();
+    vi.spyOn(repository, 'listHoldings').mockResolvedValue([{
+      ...testHolding,
+      security: { ...testHolding.security, payoutDetails: [
+        { exDividendDate: '2026-04-30', paymentDate: '2026-05-05', amount: 9, status: 'completed' },
+        { exDividendDate: '2026-05-01', amount: 1, status: 'completed' },
+        { exDividendDate: '2026-10-15', amount: 99, status: 'projected' },
+        { exDividendDate: '2026-12-15', amount: 2, status: 'projected' },
+        { exDividendDate: '2027-01-02', amount: 3, status: 'announced' },
+        { exDividendDate: '2027-04-30', paymentDate: '2027-05-05', amount: 4, status: 'projected' },
+        { exDividendDate: '2027-05-01', amount: 8, status: 'projected' },
+      ] },
+    }]);
+    const period = createProjectionPeriod('2026-11', 2026, 'rolling');
+    const { rerender } = render(<PassiveIncomePage holdingRepository={repository} period={period} />);
+
+    expect(await screen.findByText('12-Month Dividend Income')).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Distribution year' })).not.toBeInTheDocument();
+    expect(screen.getByText('Actual: $10.00 · Announced: $30.00 · Projected: $60.00')).toBeInTheDocument();
+    const chart = screen.getByRole('group', { name: /May 2026–Apr 2027 dividend income by month/ });
+    const bars = within(chart).getAllByRole('button');
+    expect(bars).toHaveLength(12);
+    expect(bars[0]).toHaveAccessibleName('May 2026, $10.00');
+    expect(bars[11]).toHaveAccessibleName('Apr 2027, $40.00, includes forecast');
+    expect(within(chart).getByRole('button', { name: 'Nov 2026, amount unavailable' })).toHaveAttribute('aria-current', 'date');
+    expect(within(screen.getByRole('region', { name: 'Q2 2026' })).getAllByRole('button')).toHaveLength(2);
+    expect(within(screen.getByRole('region', { name: 'Q2 2027' })).getAllByRole('button')).toHaveLength(1);
+    const january = within(screen.getByRole('region', { name: 'Q1 2027' })).getByRole('button', { name: /Jan 2027, 1 payment, \$30\.00, announced/ });
+    await user.click(january);
+    expect(screen.getByRole('table', { name: 'Jan 2027 distribution details' })).toBeInTheDocument();
+
+    rerender(<PassiveIncomePage holdingRepository={repository} period={createProjectionPeriod('2026-11', 2026)} />);
+    expect(screen.getByRole('button', { name: /Jan, 0 payments/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByText('Actual: $100.00 · Announced: $0.00 · Projected: $20.00')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Future Forecast' }));
+    expect(screen.getByLabelText('Forecast through year')).toHaveValue(2040);
+    expect(within(screen.getByRole('table', { name: 'Annual dividend forecast values' })).getByRole('row', { name: '2026 $120.00' })).toBeInTheDocument();
   });
 
   it('supports keyboard tab navigation and an accessible annual forecast through 2040', async () => {

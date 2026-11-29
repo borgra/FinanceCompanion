@@ -184,6 +184,7 @@ describe('NetWorthPage', () => {
     expect(retry).toBeDisabled();
   });
   it('renders saved pension grid values after HSA without making pension cells editable', async () => {
+    vi.setSystemTime(new Date(2026, 6, 1, 12));
     const pension = account({
       id: 'pension',
       name: 'City Pension',
@@ -220,6 +221,28 @@ describe('NetWorthPage', () => {
     expect(within(screen.getByRole('row', { name: /Jan-26/ })).getAllByText('$999,999.00')).toHaveLength(2);
     expect(within(screen.getByRole('row', { name: /Feb-26/ })).getAllByText('$10,302.00')[0]).toBeInTheDocument();
   });
+
+  it('carries the opening pension balance forward and uses contributions for the exact projection month', async () => {
+    vi.setSystemTime(new Date(2027, 1, 15, 12));
+    const pension = account({
+      id: 'pension',
+      name: 'City Pension',
+      type: 'Investment',
+      investmentAccountType: 'Pension',
+      startDate: '2026-12-01',
+      startingBalance: 10_000,
+      monthlyRecords: [
+        { month: 'Jan-26', credit: 0, outflows: {}, invest: 400, savings: 0 },
+        { month: 'Dec-26', credit: 0, outflows: {}, invest: 100, savings: 0 },
+        { month: 'Jan-27', credit: 0, outflows: {}, invest: 500, savings: 0 },
+      ],
+    });
+    render(<NetWorthPage accountRepository={createMockAccountRepository({ initialAccounts: [pension] })} incomeRepository={createMockIncomeSourceRepository()} holdingRepository={createMockHoldingRepository()} netWorthRepository={createMockNetWorthRepository(0)} />);
+    const january = await screen.findByRole('row', { name: /Jan-27/ });
+    expect(within(january).getAllByText('$10,600.00')).toHaveLength(2);
+    expect(within(screen.getByRole('row', { name: /Feb-27/ })).getAllByText('$10,600.00')).toHaveLength(2);
+  });
+
   it('uses the current local year and month when calculating captured banking values', async () => {
     vi.setSystemTime(new Date(2027, 7, 15, 12));
     const user = userEvent.setup();

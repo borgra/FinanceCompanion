@@ -5,6 +5,7 @@ import type { Account } from '../domain/account';
 import { createMockAccountRepository } from '../domain/accountRepository';
 import type { Holding, SecurityPayoutDetails } from '../domain/holding';
 import { createMockHoldingRepository } from '../domain/holdingRepository';
+import { createProjectionPeriod } from '../domain/projectionPeriod';
 import { HoldingsPage } from './HoldingsPage';
 import { ApiError } from '../api/httpClient';
 
@@ -16,6 +17,56 @@ const account: Account = {
 };
 
 describe('HoldingsPage dividend management', () => {
+  it('filters security distributions across years by ex-date while keeping the current holdings snapshot', async () => {
+    const user = userEvent.setup();
+    const holdingRepository = createMockHoldingRepository();
+    const accountRepository = createMockAccountRepository({ initialAccounts: [account] });
+    const holding = await holdingRepository.createHolding({
+      security: {
+        symbol: 'VTI', name: 'VTI Fund', exchange: 'NYSE', assetType: 'ETF', currency: 'USD', price: 100,
+        payoutDetails: [
+          { exDividendDate: '2026-04-30', paymentDate: '2026-05-05', amount: 1 },
+          { exDividendDate: '2026-05-01', amount: 2, mode: 'manual' },
+          { exDividendDate: '2027-04-30', paymentDate: '2027-05-05', amount: 3, status: 'projected' },
+          { exDividendDate: '2027-05-01', amount: 4, status: 'projected' },
+        ],
+      },
+      accountPositions: [{ accountId: account.id, quantity: 10 }],
+    });
+    const rollingPeriod = createProjectionPeriod('2026-11', 2026, 'rolling');
+    const { rerender } = render(
+      <HoldingsPage accountRepository={accountRepository} holdingRepository={holdingRepository} period={rollingPeriod} />,
+    );
+    expect(await screen.findByRole('region', { name: 'Investment value summary' })).toHaveAccessibleDescription(/current holdings snapshot/i);
+    const price = screen.getByLabelText('VTI price');
+    await user.clear(price);
+    await user.type(price, '222');
+    await user.click(screen.getByRole('button', { name: 'View VTI security details' }));
+    const distributions = screen.getByRole('region', { name: 'Distributions' });
+    expect(distributions).toHaveAccessibleDescription('Rolling year · May 2026–Apr 2027');
+    expect(within(distributions).getByText(/2026-05-01 · Actual/)).toBeInTheDocument();
+    expect(within(distributions).getByText(/2027-04-30 · Projected/)).toBeInTheDocument();
+    expect(within(distributions).queryByText(/2026-04-30 · Actual/)).not.toBeInTheDocument();
+    expect(within(distributions).queryByText(/2027-05-01 · Projected/)).not.toBeInTheDocument();
+
+    const calendarPeriod = createProjectionPeriod('2026-11', 2025);
+    rerender(<HoldingsPage accountRepository={accountRepository} holdingRepository={holdingRepository} period={calendarPeriod} />);
+    expect(distributions).toHaveAccessibleDescription('Calendar year 2025');
+    expect(within(distributions).getByText('No distribution events are available for this timeframe.')).toBeInTheDocument();
+    const remove = vi.spyOn(holdingRepository, 'removeHoldingPayments');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      await user.click(within(distributions).getByRole('button', { name: 'Remove all payments' }));
+      await screen.findByText(/payments removed\. Refresh distributions/i);
+      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/remove all source, manual, and projected payments/i));
+      expect(remove).toHaveBeenCalledExactlyOnceWith(holding.id);
+      expect((await holdingRepository.listHoldings())[0].security.payoutDetails).toEqual([]);
+    } finally { confirm.mockRestore(); }
+    await user.click(screen.getByRole('button', { name: 'Close security details' }));
+    expect(screen.getByLabelText('VTI price')).toHaveValue('$222.00');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+  });
+
   it('shows a server research cooldown while keeping the saved price', async () => {
     const user = userEvent.setup();
     const repository = createMockHoldingRepository();

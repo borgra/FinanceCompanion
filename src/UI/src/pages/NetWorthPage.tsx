@@ -7,6 +7,8 @@ import {
 } from '../components/FinanceTable';
 import type { Account } from '../domain/account';
 import { projectionMonthsList } from '../domain/account';
+import { getPensionProjectionRows } from '../domain/pensionProjection';
+import { calendarStart, projectionMonthsFrom } from '../domain/projectionPeriod';
 import type { AccountRepository } from '../domain/accountRepository';
 import type { Holding } from '../domain/holding';
 import type { HoldingRepository } from '../domain/holdingRepository';
@@ -52,14 +54,6 @@ const formatMoney = (value: number) => value < 0
   ? `(${currencyFormatter.format(Math.abs(value))})`
   : currencyFormatter.format(value);
 const formatPercent = (value: number) => `${value > 0 ? '+' : ''}${value.toFixed(1)}%`;
-
-const getProjectionMonths = (year: number) => {
-  const shortYear = String(year).slice(-2);
-  return projectionMonthsList.map((month, index) => ({
-    name: `${month.slice(0, 3)}-${shortYear}`,
-    dateCode: `${year}-${String(index + 1).padStart(2, '0')}`,
-  }));
-};
 
 const NET_WORTH_ACCOUNT_CATEGORIES: NetWorthAccountCategory[] = [
   { id: 'checking', label: 'Banking Checking', color: '#4f8cff', tableGroupId: 'banking', matches: (account) => account.type === 'Checking' },
@@ -141,19 +135,6 @@ const computeBankingValues = (
   });
 };
 
-export const computePensionValues = (account: Account, months: Array<{ name: string }>) => {
-  let startingAmount = Number(account.startingBalance) || 0;
-  const monthlyGrowthRate = (Number(account.yieldRate) || 0) / 100 / 12;
-  return months.map((month) => {
-    const contribution = Number(
-      account.monthlyRecords.find((record) => record.month.slice(0, 3) === month.name.slice(0, 3))?.invest,
-    ) || 0;
-    const growth = startingAmount * monthlyGrowthRate;
-    const value = startingAmount + growth + contribution;
-    startingAmount = value;
-    return { month: month.name, value };
-  });
-};
 const groupAccounts = (accounts: Account[]): NetWorthGroup[] => {
   const sorted = (items: Account[]) => [...items].sort((a, b) => a.name.localeCompare(b.name));
   return NET_WORTH_TABLE_GROUPS
@@ -342,11 +323,14 @@ export function NetWorthPage({ accountRepository, incomeRepository, holdingRepos
   useEffect(() => { if (mortgageTrackingOverride !== undefined) setTrackMortgage(mortgageTrackingOverride); }, [mortgageTrackingOverride]);
 
   const projectionYear = new Date().getFullYear();
-  const months = useMemo(() => getProjectionMonths(projectionYear), [projectionYear]);
+  const months = useMemo(() => projectionMonthsFrom(calendarStart(projectionYear)), [projectionYear]);
   const groups = useMemo(() => groupAccounts(accounts), [accounts]);
   const pensionValues = useMemo(() => new Map(accounts
     .filter((account) => account.investmentAccountType === 'Pension')
-    .map((account) => [account.id, computePensionValues(account, months)])), [accounts, months]);
+    .map((account) => [
+      account.id,
+      getPensionProjectionRows(account, months).map(({ name, total }) => ({ month: name, value: total })),
+    ])), [accounts, months]);
   const bankingValues = useMemo(() => new Map(accounts
     .filter((account) => account.type !== 'Investment')
     .map((account) => [account.id, computeBankingValues(account, incomeSources, months)])), [accounts, incomeSources, months]);

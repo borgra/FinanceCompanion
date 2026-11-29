@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Holding } from '../../domain/holding';
+import { projectionMonthsFrom } from '../../domain/projectionPeriod';
 import { buildMonthlyIncome, buildPaymentsForYear, distributionMarketDate, normalizePayoutAmount } from './dividendSchedule';
 
 const holding = (overrides: Partial<Holding['security']> = {}): Holding => ({
@@ -34,7 +35,7 @@ describe('dividend schedule', () => {
   });
 
   it('uses ex-date across month and year boundaries while retaining pay date', () => {
-    const months = buildMonthlyIncome([holding({ payoutDetails: [{ exDividendDate: '2025-12-30', paymentDate: '2026-01-06', amount: 1 }] })], 2025, 2026, '2026-03-01');
+    const months = buildMonthlyIncome([holding({ payoutDetails: [{ exDividendDate: '2025-12-30', paymentDate: '2026-01-06', amount: 1 }] })], projectionMonthsFrom('2025-01'), 2026, '2026-03-01');
     expect(months[11].payments[0].paymentDate).toBe('2026-01-06');
     expect(months[0].payments).toEqual([]);
   });

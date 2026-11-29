@@ -1,4 +1,5 @@
 import type { CorporateAction, Holding, SecurityPayoutDetails } from '../../domain/holding';
+import { type ProjectionMonth, yearOf } from '../../domain/projectionPeriod';
 
 export type DividendPaymentKind = 'actual' | 'announced' | 'projected';
 
@@ -25,22 +26,27 @@ export type DividendPayment = {
   forecastRange?: { min: string; max: string } | null;
 };
 
-export type DividendMonth = {
-  index: number;
+export type DividendMonth = ProjectionMonth & {
   isEstimate: boolean;
-  label: string;
   payments: DividendPayment[];
   total: number;
 };
 
-export const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
 // Initial research coverage uses US exchanges. Match the API market date at year boundaries.
+const marketDateFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+
 export const distributionMarketDate = (now = new Date()) => {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+  const parts = marketDateFormatter.formatToParts(now);
   const part = (type: string) => parts.find((item) => item.type === type)?.value;
   return `${part('year')}-${part('month')}-${part('day')}`;
 };
+
+export function distributionPaymentKind(payout: SecurityPayoutDetails, todayKey: string): DividendPaymentKind {
+  if (payout.status === 'projected' || payout.status === 'announced') return payout.status;
+  // Manual imports can carry the API's default completed status before their ex-date.
+  if (payout.status === 'completed' && payout.mode !== 'manual') return 'actual';
+  return payout.exDividendDate > todayKey ? 'announced' : 'actual';
+}
 
 export const normalizePayoutAmount = (
   payout: SecurityPayoutDetails,
@@ -79,20 +85,19 @@ export const safeSourceUrl = (value?: string | null) => {
 };
 
 // Income renders researched events. Growth assumptions belong only to Future Forecast.
-export const buildPaymentsForYear = (
+const buildPayments = (
   holdings: Holding[],
-  selectedYear: number,
   currentYear: number,
   todayKey: string,
+  includesDate: (date: string) => boolean,
 ): DividendPayment[] => holdings.flatMap((holding) => {
   const quantity = totalQuantity(holding);
   if (quantity <= 0 || holding.security.assetType === 'Cash') return [];
   return (holding.security.payoutDetails ?? []).flatMap((payout, index) => {
-    if (payout.excludedFromTotals || payout.status === 'superseded' || Number(payout.exDividendDate.slice(0, 4)) !== selectedYear) return [];
-    const kind: DividendPaymentKind = payout.status === 'projected' ? 'projected'
-      : payout.status === 'announced' || payout.exDividendDate > todayKey ? 'announced' : 'actual';
+    if (payout.excludedFromTotals || payout.status === 'superseded' || !includesDate(payout.exDividendDate)) return [];
+    const kind = distributionPaymentKind(payout, todayKey);
     // An expired forecast is not an actual, and missing history cannot be backfilled.
-    if (selectedYear < currentYear && kind !== 'actual') return [];
+    if (yearOf(payout.exDividendDate) < currentYear && kind !== 'actual') return [];
     if (kind === 'projected' && payout.exDividendDate <= todayKey) return [];
     const perShareAmount = effectivePayoutAmount(holding, payout, holding.security.dividendResearchAsOf ?? todayKey);
     if (!Number.isFinite(perShareAmount) || perShareAmount <= 0) return [];
@@ -122,21 +127,27 @@ export const buildPaymentsForYear = (
   });
 });
 
-export const buildMonthlyIncome = (
+export const buildPaymentsForYear = (
   holdings: Holding[],
   selectedYear: number,
   currentYear: number,
   todayKey: string,
+): DividendPayment[] => buildPayments(holdings, currentYear, todayKey, (date) => yearOf(date) === selectedYear);
+
+export const buildMonthlyIncome = (
+  holdings: Holding[],
+  months: ProjectionMonth[],
+  currentYear: number,
+  todayKey: string,
 ): DividendMonth[] => {
-  const payments = buildPaymentsForYear(holdings, selectedYear, currentYear, todayKey);
-  return monthLabels.map((label, index) => {
-    const monthPayments = payments
-      .filter((payment) => Number(payment.date.slice(5, 7)) - 1 === index)
+  const monthCodes = new Set(months.map(({ dateCode }) => dateCode));
+  const payments = buildPayments(holdings, currentYear, todayKey, (date) => monthCodes.has(date.slice(0, 7)));
+  return months.map((month) => {
+    const monthPayments = payments.filter((payment) => payment.date.slice(0, 7) === month.dateCode)
       .sort((left, right) => left.date.localeCompare(right.date) || left.symbol.localeCompare(right.symbol));
     return {
-      index,
+      ...month,
       isEstimate: monthPayments.some((payment) => payment.isEstimate),
-      label,
       payments: monthPayments,
       total: monthPayments.reduce((sum, payment) => sum + payment.amount, 0),
     };

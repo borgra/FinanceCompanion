@@ -3,6 +3,9 @@ import type { AccountRepository } from '../domain/accountRepository';
 import type { HoldingRepository } from '../domain/holdingRepository';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
 import type { RetirementPlanRepository } from '../domain/retirementPlanRepository';
+import { createProjectionPeriod, type ProjectionMode } from '../domain/projectionPeriod';
+import { ProjectionPeriodControls } from '../components/ProjectionPeriodControls';
+import { useLocalProjectionMonth } from '../hooks/useLocalProjectionMonth';
 import { FundingSchedulePage } from './FundingSchedulePage';
 import { HoldingsPage } from './HoldingsPage';
 import { PassiveIncomePage } from './PassiveIncomePage';
@@ -64,6 +67,13 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
   const resolvedRetirementPlanRepository = retirementPlanRepository ?? fallbackRetirementPlanRepository;
   const [activeSectionId, setActiveSectionId] =
     useState<InvestingSectionId>('funding-schedule');
+  const { currentMonthCode, refreshCurrentMonth } = useLocalProjectionMonth();
+  const [calendarYear, setCalendarYear] = useState<number>();
+  const [periodMode, setPeriodMode] = useState<ProjectionMode>('calendar');
+  const period = useMemo(
+    () => createProjectionPeriod(currentMonthCode, calendarYear, periodMode),
+    [currentMonthCode, calendarYear, periodMode],
+  );
 
   const activeSection = useMemo(
     () =>
@@ -81,7 +91,7 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
         </div>
       </header>
 
-      <section className="toolbar" aria-label="Investing sections">
+      <section className="toolbar projection-toolbar" aria-label="Investing sections and timeframe">
         <div className="filter-tabs" role="tablist" aria-label="Investing sections">
           {investingSections.map((section) => (
             <button
@@ -92,12 +102,23 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
               key={section.id}
               role="tab"
               type="button"
-              onClick={() => setActiveSectionId(section.id)}
+              onClick={() => {
+                refreshCurrentMonth();
+                setActiveSectionId(section.id);
+              }}
             >
               {section.label}
             </button>
           ))}
         </div>
+        <ProjectionPeriodControls
+          period={period}
+          onCalendarYearChange={setCalendarYear}
+          onToggle={() => {
+            refreshCurrentMonth();
+            setPeriodMode((current) => current === 'calendar' ? 'rolling' : 'calendar');
+          }}
+        />
       </section>
 
       {activeSection.id === 'funding-schedule' ? (
@@ -109,6 +130,7 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
           <FundingSchedulePage
             accountRepository={accountRepository}
             incomeRepository={incomeRepository}
+            period={period}
           />
         </section>
       ) : activeSection.id === 'holdings' ? (
@@ -120,6 +142,7 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
           <HoldingsPage
             accountRepository={accountRepository}
             holdingRepository={holdingRepository}
+            period={period}
           />
         </section>
       ) : activeSection.id === 'passive-income' ? (
@@ -128,7 +151,7 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
           id={`investing-panel-${activeSection.id}`}
           role="tabpanel"
         >
-          <PassiveIncomePage holdingRepository={holdingRepository} />
+          <PassiveIncomePage holdingRepository={holdingRepository} period={period} />
         </section>
       ) : (
         <section
@@ -136,7 +159,13 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
           id={`investing-panel-${activeSection.id}`}
           role="tabpanel"
         >
-          <RetirementPlanningPage accountRepository={accountRepository} holdingRepository={holdingRepository} retirementPlanRepository={resolvedRetirementPlanRepository} onAddHoldings={() => setActiveSectionId('holdings')} />
+          <RetirementPlanningPage
+            accountRepository={accountRepository}
+            holdingRepository={holdingRepository}
+            retirementPlanRepository={resolvedRetirementPlanRepository}
+            period={period}
+            onAddHoldings={() => setActiveSectionId('holdings')}
+          />
           <p className="sr-only">{activeSection.description}</p>
         </section>
       )}

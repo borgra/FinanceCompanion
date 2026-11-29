@@ -1,5 +1,6 @@
 import type { Account } from './account';
-import { recordMonthCode } from './bankProjectionPeriod';
+import { recordMonthCode } from './projectionPeriod';
+export { localMonthCode } from './projectionPeriod';
 
 export const minimumAmountError = 'Enter an amount from $0 to $999,999,999.99 with no more than two decimal places, or leave blank.';
 
@@ -48,9 +49,6 @@ export function minimumPercentage(current: number, minimum: number): string {
   const percentage = Number(numerator < 0n ? -tenths : tenths) / 10;
   return `${new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(percentage)}%`;
 }
-
-export const localMonthCode = (date = new Date()): string =>
-  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 
 export function currentMinimumBalance(
   account: Account,

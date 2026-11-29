@@ -1,10 +1,13 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { CorporateAction, SecurityMetadata, SecurityPayoutDetails } from '../domain/holding';
+import type { ProjectionPeriod } from '../domain/projectionPeriod';
+import { distributionMarketDate, distributionPaymentKind, type DividendPaymentKind } from '../features/passiveIncome/dividendSchedule';
 
 type SecurityDetailsDialogProps = {
   security: SecurityMetadata;
   manageDividends?: boolean;
+  period?: ProjectionPeriod;
   onClose: () => void;
   onSaveCorporateActions: (actions: CorporateAction[]) => Promise<void>;
   onSaveDividendSettings: (dividendGrowthRate: number | null, manageDividends: boolean) => Promise<void>;
@@ -21,8 +24,11 @@ const formatOptional = (value: number | null | undefined, formatter = numberForm
 const cloneActions = (actions: CorporateAction[] = []) => actions.map((action) => ({ ...action }));
 const toPercentDraft = (value: number | null | undefined) => value == null ? '' : String(value * 100);
 
-const distributionStatus = (payout: SecurityPayoutDetails) =>
-  payout.status === 'projected' ? 'Projected' : payout.status === 'announced' ? 'Announced' : 'Actual';
+const distributionKindLabels: Record<DividendPaymentKind, string> = {
+  actual: 'Actual',
+  announced: 'Announced',
+  projected: 'Projected',
+};
 
 const distributionAmount = (payout: SecurityPayoutDetails, currency: string) => {
   const amount = payout.amountPerShare == null ? payout.amount : Number(payout.amountPerShare);
@@ -46,7 +52,7 @@ const isValidAction = (action: CorporateAction) =>
   Boolean(action.effectiveDate) && action.oldShares > 0 && action.newShares > 0 && action.oldShares !== action.newShares &&
   (action.type === 'stock_split' ? action.newShares > action.oldShares : action.newShares < action.oldShares);
 
-export function SecurityDetailsDialog({ security, manageDividends = true, onClose, onSaveCorporateActions, onSaveDividendSettings, onRemovePayments }: SecurityDetailsDialogProps) {
+export function SecurityDetailsDialog({ security, manageDividends = true, period, onClose, onSaveCorporateActions, onSaveDividendSettings, onRemovePayments }: SecurityDetailsDialogProps) {
   const [activeTab, setActiveTab] = useState<'details' | 'actions'>('details');
   const [actionDrafts, setActionDrafts] = useState(() => cloneActions(security.corporateActions));
   const [isSavingActions, setIsSavingActions] = useState(false);
@@ -70,9 +76,13 @@ export function SecurityDetailsDialog({ security, manageDividends = true, onClos
       && value != null && value !== '' && (typeof value !== 'object' || Object.keys(value).length > 0));
   const savedActions = useMemo(() => cloneActions(security.corporateActions), [security.corporateActions]);
   const savedDividendGrowthRateDraft = useMemo(() => toPercentDraft(security.dividendGrowthRate), [security.dividendGrowthRate]);
-  const distributions = useMemo(() => (security.payoutDetails ?? [])
-    .filter((payout) => payout.status !== 'superseded')
-    .sort((left, right) => right.exDividendDate.localeCompare(left.exDividendDate)), [security.payoutDetails]);
+  const distributions = useMemo(() => {
+    const months = period ? new Set(period.months.map((month) => month.dateCode)) : undefined;
+    return (security.payoutDetails ?? [])
+      .filter((payout) => payout.status !== 'superseded' && (!months || months.has(payout.exDividendDate.slice(0, 7))))
+      .sort((left, right) => right.exDividendDate.localeCompare(left.exDividendDate));
+  }, [period, security.payoutDetails]);
+  const todayKey = distributionMarketDate();
   const priceSource = sourceLink(security.priceSourceUrl);
   const priceBasisLabel = security.priceBasis === 'latest_close' ? 'Latest closing price'
     : security.priceBasis === 'delayed_quote' ? 'Delayed quote' : null;
@@ -199,20 +209,21 @@ export function SecurityDetailsDialog({ security, manageDividends = true, onClos
               <button className="secondary-action" type="button" disabled={!dividendSettingsChanged || isMutationPending} onClick={() => { setDividendGrowthRateDraft(savedDividendGrowthRateDraft); setManageDividendsDraft(manageDividends); setDividendGrowthRateBadInput(false); setDividendGrowthRateError(null); setDividendSettingsError(null); setDividendSettingsSaved(false); }}>Reset</button>
               <button className="primary-action" type="submit" disabled={!dividendSettingsChanged || isMutationPending}>{isSavingDividendSettings ? 'Saving...' : 'Save changes'}</button>
             </div>
-            <section aria-labelledby="security-distributions-heading">
+            <section aria-labelledby="security-distributions-heading" aria-describedby={period ? 'security-distributions-period' : undefined}>
               <h3 id="security-distributions-heading">Distributions</h3>
+              {period ? <p id="security-distributions-period" className="status-copy" aria-live="polite">{period.label}</p> : null}
               <p className="status-copy">Events use ex-dates. Projected amounts and dates are estimates.</p>
-              {onRemovePayments ? <button className="link-button link-button-danger" type="button" disabled={!hasSavedPayments || isMutationPending} aria-busy={isRemovingPayments} onClick={() => void removePayments()}>{isRemovingPayments ? 'Removing payments…' : 'Remove payments'}</button> : null}
+              {onRemovePayments ? <button className="link-button link-button-danger" type="button" disabled={!hasSavedPayments || isMutationPending} aria-busy={isRemovingPayments} onClick={() => void removePayments()}>{isRemovingPayments ? 'Removing payments…' : period ? 'Remove all payments' : 'Remove payments'}</button> : null}
               {removePaymentsError ? <p className="form-error" role="alert">{removePaymentsError}</p> : null}
               {paymentsRemoved ? <p className="status-copy" role="status">Payments removed. Refresh distributions to load source payments again.</p> : null}
               {security.dividendResearchRetrievedAt ? <p className="status-copy">{security.dividendResearchProvider === 'stub' ? 'Stub data' : 'Last researched'}: {security.dividendResearchRetrievedAt}{security.dividendResearchStatus ? ` · ${security.dividendResearchStatus}` : ''}</p> : null}
               {security.dividendResearchWarnings?.length ? <ul>{security.dividendResearchWarnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul> : null}
-              {distributions.length === 0 ? <p className="status-copy">No distribution events are available.</p> : distributions.map((payout, index) => {
+              {distributions.length === 0 ? <p className="status-copy">{period ? 'No distribution events are available for this timeframe.' : 'No distribution events are available.'}</p> : distributions.map((payout, index) => {
                 const currency = payout.currency || security.currency;
                 const sourceUrl = sourceLink(payout.sourceUrl);
                 const basis = payout.shareBasis || (payout.mode !== 'manual' ? security.dividendResearchAdjustmentBasis : undefined);
                 return <details key={payout.eventId || `${payout.exDividendDate}-${index}`}>
-                  <summary>{payout.exDividendDate} · {distributionStatus(payout)}{payout.excludedFromTotals ? ' · Conflicting event · excluded from totals' : ''} · {distributionAmount(payout, security.currency)} {currency} per share</summary>
+                  <summary>{payout.exDividendDate} · {distributionKindLabels[distributionPaymentKind(payout, todayKey)]}{payout.excludedFromTotals ? ' · Conflicting event · excluded from totals' : ''} · {distributionAmount(payout, security.currency)} {currency} per share</summary>
                   <dl className="security-details-grid">
                     <div><dt>Ex-date</dt><dd>{payout.exDividendDate}</dd></div>
                     <div><dt>Payment date</dt><dd>{payout.paymentDate || 'Not available'}</dd></div>

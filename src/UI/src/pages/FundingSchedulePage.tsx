@@ -8,25 +8,34 @@ import {
 import type { AccountRepository } from '../domain/accountRepository';
 import type { IncomeSource } from '../domain/incomeSource';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
+import { emptyProjectionRecord, updateProjectionRecords } from '../domain/bankProjectionPeriod';
+import { getPensionProjectionRows } from '../domain/pensionProjection';
 import {
-  defaultMonthlyRecords,
-  projectionMonthsList,
+  calendarStart,
+  createProjectionPeriod,
+  formatProjectionMonth,
+  localMonthCode,
+  projectionMonthsFrom,
+  recordMonthCode,
+  type ProjectionMonth,
+  type ProjectionPeriod,
+  yearOf,
+} from '../domain/projectionPeriod';
+import {
   toAccountDraft,
   type Account,
   type AccountDraft,
   type InvestmentBrokerage,
   type InvestmentAccountType,
-  type MonthlyRecord,
 } from '../domain/account';
 
 type FundingSchedulePageProps = {
   accountRepository: AccountRepository;
   incomeRepository: IncomeSourceRepository;
+  period?: ProjectionPeriod;
 };
 
 type InvestmentGroupId = 'taxable' | 'retirement' | 'hsa' | 'pension';
-
-type ScheduleMetricScope = 'all' | InvestmentGroupId;
 
 const currencyFormatter = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -36,8 +45,6 @@ const currencyFormatter = new Intl.NumberFormat('en-US', {
 const payrollDeductibleTypes: InvestmentAccountType[] = ['401k', 'HSA'];
 const maxAccountNameLength = 100;
 const maxAccountBalance = 999_999_999.99;
-const getCurrentProjectionMonthIndex = (date: Date) =>
-  Math.max(0, Math.min(projectionMonthsList.length - 1, date.getMonth()));
 const investmentGroups: Array<{
   id: InvestmentGroupId;
   label: string;
@@ -109,7 +116,7 @@ const parseMoneyInput = (value: string) => Number(value.replace(/[$,\s]/g, '')) 
 
 const toMonthInputValue = (dateValue: string) => dateValue.slice(0, 7);
 
-const toStoredMonthStart = (monthValue: string) => `${monthValue || '2026-01'}-01`;
+const toStoredMonthStart = (monthValue: string) => monthValue ? `${monthValue}-01` : '';
 
 const isPayrollDeductible = (account: Account) =>
   account.type === 'Investment' &&
@@ -131,38 +138,24 @@ const getInvestmentGroupIdForType = (
 const getInvestmentGroupId = (account: Account): InvestmentGroupId =>
   getInvestmentGroupIdForType(account.investmentAccountType);
 
-const getRecordForMonth = (account: Account, month: string): MonthlyRecord =>
-  account.monthlyRecords.find((record) => record.month === month) ?? {
-    month,
-    credit: 0,
-    outflows: {},
-    invest: 0,
-    savings: 0,
-  };
+const openingMonth = (account: Account) => account.startDate?.slice(0, 7) || '2026-01';
 
-const ensureScheduleRecords = (account: Account) => {
-  const existingRecords = new Map(account.monthlyRecords.map((record) => [record.month, record]));
-  return projectionMonthsList.map(
-    (month) =>
-      existingRecords.get(month) ?? {
-        month,
-        credit: 0,
-        outflows: {},
-        invest: 0,
-        savings: 0,
-      },
-  );
-};
+const isOpenInMonth = (account: Account, month: string) => month >= openingMonth(account);
+
+const getScheduledInvestment = (account: Account, month: string): number => isOpenInMonth(account, month)
+  ? account.monthlyRecords.find((record) => recordMonthCode(record.month) === month)?.invest ?? 0
+  : 0;
 
 const emptyInvestmentDraft = (
   investmentAccountType: InvestmentAccountType = 'Taxable',
+  startDate = `${calendarStart(yearOf(localMonthCode()))}-01`,
 ): InvestmentAccountDraft => ({
   name: '',
   investmentAccountType,
   investmentBrokerage: 'Fidelity',
   manageHoldings: true,
   startingBalance: '',
-  startDate: '2026-01-01',
+  startDate,
   yieldRate: '',
   yearlyContribution: '',
   employerIncomeSourceId: '',
@@ -205,11 +198,11 @@ const accountToInvestmentDraft = (account: Account): InvestmentAccountDraft => (
   employerName: account.employerName || '',
 });
 
-const draftToAccountDraft = (draft: InvestmentAccountDraft): AccountDraft => ({
+const draftToAccountDraft = (draft: InvestmentAccountDraft, startDate: string): AccountDraft => ({
   name: draft.name.trim(),
   type: 'Investment',
   startingBalance: String(Number(draft.startingBalance) || 0),
-  startDate: draft.startDate || '2026-01-01',
+  startDate,
   yieldRate: String(Number(draft.yieldRate) || 0),
   assignedIncomeSourceIds: [],
   savingsAccountId: '',
@@ -225,29 +218,21 @@ const draftToAccountDraft = (draft: InvestmentAccountDraft): AccountDraft => ({
   employerMatchPercent: draft.employerMatchPercent,
   employerName: draft.employerName,
   columns: [],
-  monthlyRecords: defaultMonthlyRecords(),
+  monthlyRecords: projectionMonthsFrom(calendarStart(yearOf(startDate))).map(emptyProjectionRecord),
 });
 
-const getIncomeSourceBasePay = (source: IncomeSource | undefined) => {
-  if (!source) return 0;
-  const sortedPeriods = [...source.periods].sort((left, right) =>
-    left.startDate.localeCompare(right.startDate),
-  );
-  return sortedPeriods[sortedPeriods.length - 1]?.yearlyGrossAmount ?? 0;
-};
+const getIncomePeriod = (source: IncomeSource | undefined, month: string) =>
+  source?.periods.reduce<IncomeSource['periods'][number] | undefined>((latest, period) => {
+    if (period.startDate.slice(0, 7) > month || (period.endDate && period.endDate.slice(0, 7) < month)) return latest;
+    return !latest || period.startDate > latest.startDate ? period : latest;
+  }, undefined);
 
-const getTotalGrossIncome = (sources: IncomeSource[]) =>
-  sources.reduce((sum, source) => sum + getIncomeSourceBasePay(source), 0);
-
-const getTotalNetIncome = (sources: IncomeSource[]) =>
-  sources.reduce((sum, source) => {
-    const gross = getIncomeSourceBasePay(source);
-    const sortedPeriods = [...source.periods].sort((left, right) =>
-      left.startDate.localeCompare(right.startDate),
-    );
-    const netPercentage = sortedPeriods[sortedPeriods.length - 1]?.netPercentage ?? 0;
-    return sum + gross * (netPercentage / 100);
-  }, 0);
+const getMonthlyIncome = (sources: IncomeSource[], month: string) =>
+  sources.reduce((income, source) => {
+    const period = getIncomePeriod(source, month);
+    const gross = (period?.yearlyGrossAmount ?? 0) / 12;
+    return { gross: income.gross + gross, net: income.net + gross * (period?.netPercentage ?? 0) / 100 };
+  }, { gross: 0, net: 0 });
 
 const getEmployerMatchDefaultStartDate = (source: IncomeSource | undefined) => {
   if (!source?.periods.length) return '';
@@ -259,40 +244,24 @@ const getEmployerMatchDefaultStartDate = (source: IncomeSource | undefined) => {
   return `${start.getUTCFullYear()}-${String(start.getUTCMonth() + 1).padStart(2, '0')}-01`;
 };
 
-const monthToDateCode = (month: string) => {
-  const [monthName, shortYear] = month.split('-');
-  const monthIndex = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec',
-  ].indexOf(monthName);
-  return `20${shortYear}-${String(monthIndex + 1).padStart(2, '0')}`;
-};
+const getEmployeeContribution = (account: Account, month: string) =>
+  isOpenInMonth(account, month) ? (account.yearlyContribution || 0) / 12 : 0;
 
 const calculateEmployerMatch = (
   account: Account,
   incomeSources: IncomeSource[],
   month: string,
 ) => {
-  if (!isPayrollDeductible(account)) return 0;
+  if (!isOpenInMonth(account, month)) return 0;
   const matchStartCode = account.employerMatchStartDate?.slice(0, 7);
-  if (matchStartCode && monthToDateCode(month) < matchStartCode) return 0;
+  if (matchStartCode && month < matchStartCode) return 0;
 
   if (!account.employerIncomeSourceId) {
     return account.employerMatchAmount ?? 0;
   }
 
   const employer = incomeSources.find((source) => source.id === account.employerIncomeSourceId);
-  const basePay = getIncomeSourceBasePay(employer);
+  const basePay = getIncomePeriod(employer, month)?.yearlyGrossAmount ?? 0;
   const employeeAnnualContribution = account.yearlyContribution || 0;
   const matchableContribution = Math.min(
     employeeAnnualContribution,
@@ -308,49 +277,33 @@ const getMonthlyContribution = (
   incomeSources: IncomeSource[],
 ) => {
   if (isPayrollDeductible(account)) {
-    return (account.yearlyContribution || 0) / 12 + calculateEmployerMatch(account, incomeSources, month);
+    return getEmployeeContribution(account, month) + calculateEmployerMatch(account, incomeSources, month);
   }
-  return getRecordForMonth(account, month).invest;
+  return getScheduledInvestment(account, month);
 };
 
-const getScopeContribution = (
+const getTotalContribution = (
   accounts: Account[],
   month: string,
   incomeSources: IncomeSource[],
-  scope: ScheduleMetricScope,
-) =>
-  accounts
-    .filter((account) => scope === 'all' || getInvestmentGroupId(account) === scope)
-    .reduce((sum, account) => sum + getMonthlyContribution(account, month, incomeSources), 0);
+) => accounts.reduce((sum, account) => sum + getMonthlyContribution(account, month, incomeSources), 0);
 
-export const getPensionProjectionRows = (account: Account) => {
-  let startingAmount = account.startingBalance;
-  const monthlyGrowthRate = account.yieldRate / 100 / 12;
-
-  return projectionMonthsList.map((month) => {
-    const contribution = getRecordForMonth(account, month).invest;
-    const growthAmount = startingAmount * monthlyGrowthRate;
-    const total = startingAmount + growthAmount + contribution;
-    const row = { month, startingAmount, growthAmount, contribution, total };
-    startingAmount = total;
-    return row;
-  });
+const getProjectionRowClass = (month: string, currentMonth: string) => {
+  if (month === currentMonth) return 'excel-row-current';
+  return month > currentMonth ? 'excel-row-forecast' : 'excel-row-actual';
 };
-
-const getAccountCurrentContribution = (
-  account: Account,
-  incomeSources: IncomeSource[],
-  currentProjectionMonthIndex: number,
-) =>
-  projectionMonthsList
-    .slice(0, currentProjectionMonthIndex + 1)
-    .reduce((sum, month) => sum + getMonthlyContribution(account, month, incomeSources), 0);
 
 export function FundingSchedulePage({
   accountRepository,
   incomeRepository,
+  period: selectedPeriod,
 }: FundingSchedulePageProps) {
-  const currentProjectionMonthIndex = getCurrentProjectionMonthIndex(new Date());
+  const fallbackMonthCode = localMonthCode();
+  const period = useMemo(
+    () => selectedPeriod ?? createProjectionPeriod(fallbackMonthCode),
+    [selectedPeriod, fallbackMonthCode],
+  );
+  const { currentMonthCode, months: scheduleMonths } = period;
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [draftAccounts, setDraftAccounts] = useState<Account[]>([]);
   const [incomeSources, setIncomeSources] = useState<IncomeSource[]>([]);
@@ -380,13 +333,6 @@ export function FundingSchedulePage({
     ]);
   }, []);
 
-  const refreshAccounts = useCallback(async () => {
-    const loadedAccounts = await accountRepository.listAccounts();
-    setAccounts(loadedAccounts);
-    setDraftAccounts(loadedAccounts.map((account) => ({ ...account })));
-    syncInvestmentAccountOrder(loadedAccounts);
-  }, [accountRepository, syncInvestmentAccountOrder]);
-
   useEffect(() => {
     void (async () => {
       setIsLoading(true);
@@ -407,6 +353,20 @@ export function FundingSchedulePage({
       }
     })();
   }, [accountRepository, incomeRepository, syncInvestmentAccountOrder]);
+
+  const applySavedAccounts = (savedAccounts: Account[]) => {
+    const savedIds = new Set(savedAccounts.map(({ id }) => id));
+    const mergeSaved = (previous: Account[]) => [
+      ...previous.filter(({ id }) => !savedIds.has(id)),
+      ...savedAccounts,
+    ];
+    setAccounts(mergeSaved);
+    setDraftAccounts(mergeSaved);
+    setInvestmentAccountOrder((previous) => [
+      ...previous,
+      ...savedAccounts.map(({ id }) => id).filter((id) => !previous.includes(id)),
+    ]);
+  };
 
   const checkingAccounts = useMemo(
     () => accounts.filter((account) => account.type === 'Checking'),
@@ -438,89 +398,60 @@ export function FundingSchedulePage({
     () => investmentAccounts.filter(isAfterTaxAssignable),
     [investmentAccounts],
   );
-  const annualGrossIncome = useMemo(() => getTotalGrossIncome(incomeSources), [incomeSources]);
-  const annualNetIncome = useMemo(() => getTotalNetIncome(incomeSources), [incomeSources]);
-  const monthlyGrossIncome = annualGrossIncome / 12;
-  const monthlyNetIncome = annualNetIncome / 12;
   const activeGroup = investmentGroups.find((group) => group.id === activeGroupId) ?? investmentGroups[0];
   const activeInvestmentAccounts = investmentAccountsByGroup[activeGroup.id];
   const selectedPension = investmentAccountsByGroup.pension.find(
     (account) => account.id === selectedPensionAccountId,
   ) ?? investmentAccountsByGroup.pension[0];
-  const pensionProjectionRows = selectedPension ? getPensionProjectionRows(selectedPension) : [];
+  const pensionProjectionRows = useMemo(
+    () => selectedPension ? getPensionProjectionRows(selectedPension, scheduleMonths) : [],
+    [selectedPension, scheduleMonths],
+  );
   const showsBudgetColumn = activeGroup.id === 'taxable';
   const showsRemainingColumn = activeGroup.id === 'taxable';
+  const visibleCurrentMonths = scheduleMonths.filter(({ dateCode }) => dateCode <= currentMonthCode);
 
-  const yearlyMetrics = useMemo(() => {
-    const totalByScope = (scope: ScheduleMetricScope) =>
-      projectionMonthsList.reduce(
-        (sum, month) => sum + getScopeContribution(investmentAccounts, month, incomeSources, scope),
-        0,
-      );
+  const monthlyIncomeByDate = useMemo(() => new Map(
+    scheduleMonths.map(({ dateCode }) => [dateCode, getMonthlyIncome(incomeSources, dateCode)]),
+  ), [incomeSources, scheduleMonths]);
+  const periodIncome = Array.from(monthlyIncomeByDate.values()).reduce((total, { gross, net }) => ({
+    gross: total.gross + gross,
+    net: total.net + net,
+  }), { gross: 0, net: 0 });
+  const contributionsByAccount = useMemo(() => new Map(
+    investmentAccounts.map((account) => {
+      let current = 0;
+      let planned = 0;
+      for (const { dateCode } of scheduleMonths) {
+        const amount = getMonthlyContribution(account, dateCode, incomeSources);
+        planned += amount;
+        if (dateCode <= currentMonthCode) current += amount;
+      }
+      return [account.id, { current, planned }];
+    }),
+  ), [investmentAccounts, scheduleMonths, incomeSources, currentMonthCode]);
+  const plannedByGroup = Object.entries(investmentAccountsByGroup).map(([group, items]) => [
+    group,
+    items.reduce((total, account) => total + (contributionsByAccount.get(account.id)?.planned ?? 0), 0),
+  ] as const);
+  const plannedTotalByGroup = new Map(plannedByGroup);
+  const plannedTotal = plannedByGroup.reduce((total, [, amount]) => total + amount, 0);
 
-    return {
-      all: totalByScope('all'),
-      taxable: totalByScope('taxable'),
-      retirement: totalByScope('retirement'),
-      hsa: totalByScope('hsa'),
-      pension: totalByScope('pension'),
-    };
-  }, [incomeSources, investmentAccounts]);
-
-  const updateNonPayrollAllocation = (accountId: string, month: string, value: string) => {
-    const available = checkingAccounts.reduce(
-      (sum, account) => sum + getRecordForMonth(account, month).invest,
-      0,
-    );
-    const otherAssigned = nonPayrollInvestmentAccounts
-      .filter((account) => account.id !== accountId)
-      .reduce((sum, account) => sum + getRecordForMonth(account, month).invest, 0);
-    const nextValue = Math.min(
-      parseMoneyInput(value),
-      Math.max(0, available - otherAssigned),
-    );
-    setDraftAccounts((currentAccounts) =>
-      currentAccounts.map((account) => {
-        if (account.id !== accountId) return account;
-        const records = ensureScheduleRecords(account).map((record) =>
-          record.month === month ? { ...record, invest: nextValue } : record,
-        );
-        return { ...account, monthlyRecords: records };
-      }),
-    );
-  };
-
-  const fillDownNonPayrollAllocation = (
-    accountId: string,
-    startMonthIndex: number,
-    value: string,
-  ) => {
+  const updateNonPayrollAllocation = (accountId: string, months: ProjectionMonth[], value: string) => {
+    if (isSaving) return;
     const parsedValue = parseMoneyInput(value);
 
     setDraftAccounts((currentAccounts) =>
       currentAccounts.map((account) => {
         if (account.id !== accountId) return account;
-
-        const records = ensureScheduleRecords(account).map((record, rowIndex) => {
-          if (rowIndex < startMonthIndex) return record;
-
-          const available = checkingAccounts.reduce(
-            (sum, checkingAccount) =>
-              sum + getRecordForMonth(checkingAccount, record.month).invest,
-            0,
-          );
-          const otherAssigned = currentAccounts
-            .filter(
-              (candidate) =>
-                candidate.id !== accountId && isAfterTaxAssignable(candidate),
-            )
-            .reduce(
-              (sum, candidate) =>
-                sum + getRecordForMonth(candidate, record.month).invest,
-              0,
-            );
+        const otherAccounts = currentAccounts.filter(
+          (candidate) => candidate.id !== accountId && isAfterTaxAssignable(candidate),
+        );
+        const editableMonths = months.filter(({ dateCode }) => isOpenInMonth(account, dateCode));
+        const records = updateProjectionRecords(account.monthlyRecords, editableMonths, (record, month) => {
+          const available = checkingAccounts.reduce((sum, candidate) => sum + getScheduledInvestment(candidate, month), 0);
+          const otherAssigned = otherAccounts.reduce((sum, candidate) => sum + getScheduledInvestment(candidate, month), 0);
           const nextValue = Math.min(parsedValue, Math.max(0, available - otherAssigned));
-
           return { ...record, invest: nextValue };
         });
 
@@ -530,16 +461,18 @@ export function FundingSchedulePage({
   };
 
 
-  const updatePensionContribution = (accountId: string, month: string, value: string) => {
+  const updatePensionContribution = (accountId: string, month: ProjectionMonth, value: string) => {
+    if (isSaving) return;
     const nextValue = Math.max(0, parseMoneyInput(value));
     setDraftAccounts((currentAccounts) =>
       currentAccounts.map((account) =>
-        account.id === accountId
+        account.id === accountId && isOpenInMonth(account, month.dateCode)
           ? {
               ...account,
-              monthlyRecords: ensureScheduleRecords(account).map((record) =>
-                record.month === month ? { ...record, invest: nextValue } : record,
-              ),
+              monthlyRecords: updateProjectionRecords(account.monthlyRecords, [month], (record) => ({
+                ...record,
+                invest: nextValue,
+              })),
             }
           : account,
       ),
@@ -583,7 +516,7 @@ export function FundingSchedulePage({
         : activeGroupId === 'hsa' ? 'HSA'
           : activeGroupId === 'pension' ? 'Pension'
             : 'Taxable';
-    setAccountDraft(emptyInvestmentDraft(defaultType));
+    setAccountDraft(emptyInvestmentDraft(defaultType, `${calendarStart(yearOf(currentMonthCode))}-01`));
     setAccountError(undefined);
     setPensionValidationError(undefined);
     setIsAccountModalOpen(true);
@@ -606,6 +539,7 @@ export function FundingSchedulePage({
   };
 
   const saveInvestmentAccount = async () => {
+    if (isSaving) return;
     const name = accountDraft.name.trim();
     const startingBalance = Number(accountDraft.startingBalance);
     const matchRate = Number(accountDraft.employerMatchRatePercent);
@@ -655,19 +589,22 @@ export function FundingSchedulePage({
     setIsSaving(true);
     setAccountError(undefined);
     try {
-      const payload = draftToAccountDraft(accountDraft);
+      const startDate = accountDraft.startDate || `${calendarStart(yearOf(currentMonthCode))}-01`;
+      const payload = draftToAccountDraft(accountDraft, startDate);
       if (editingAccountId) {
         const existingAccount = investmentAccounts.find((account) => account.id === editingAccountId);
-        await accountRepository.updateAccount(editingAccountId, {
+        if (!existingAccount) throw new Error('The investment account is unavailable.');
+        const saved = await accountRepository.updateAccount(editingAccountId, {
           ...payload,
-          monthlyRecords: existingAccount
-            ? ensureScheduleRecords(existingAccount)
-            : defaultMonthlyRecords(),
+          columns: existingAccount.columns,
+          monthlyRecords: existingAccount.monthlyRecords,
         });
+        applySavedAccounts([saved]);
       } else {
-        await accountRepository.createAccount(payload);
+        const created = await accountRepository.createAccount(payload);
+        applySavedAccounts([created]);
+        if (isPension) setSelectedPensionAccountId(created.id);
       }
-      await refreshAccounts();
       setActiveGroupId(getInvestmentGroupIdForType(accountDraft.investmentAccountType));
       closeAccountModal();
     } catch {
@@ -678,12 +615,14 @@ export function FundingSchedulePage({
   };
 
   const deleteInvestmentAccount = async (account: Account) => {
-    if (!window.confirm(`Delete ${account.name}?`)) return;
+    if (isSaving || !window.confirm(`Delete ${account.name}?`)) return;
     setIsSaving(true);
     setAccountError(undefined);
     try {
       await accountRepository.deleteAccount(account.id);
-      await refreshAccounts();
+      setAccounts((previous) => previous.filter(({ id }) => id !== account.id));
+      setDraftAccounts((previous) => previous.filter(({ id }) => id !== account.id));
+      setInvestmentAccountOrder((previous) => previous.filter((id) => id !== account.id));
     } catch {
       setAccountError('Investment account could not be deleted. Try again.');
     } finally {
@@ -692,21 +631,20 @@ export function FundingSchedulePage({
   };
 
   const saveSchedule = async () => {
+    if (isSaving) return;
+    const changedAccounts = investmentAccounts.filter((account) => {
+      const persisted = accounts.find((candidate) => candidate.id === account.id);
+      return !persisted || JSON.stringify(account) !== JSON.stringify(persisted);
+    });
     setIsSaving(true);
     setSaveError(undefined);
     try {
-      const changedAccounts = investmentAccounts.filter((account) => {
-        const persisted = accounts.find((candidate) => candidate.id === account.id);
-        return !persisted || JSON.stringify(account) !== JSON.stringify(persisted);
-      });
-      await accountRepository.updateAccountsBatch(changedAccounts.map((account) => ({
+      if (changedAccounts.length === 0) return;
+      const saved = await accountRepository.updateAccountsBatch(changedAccounts.map((account) => ({
         id: account.id,
-        draft: { ...toAccountDraft(account), monthlyRecords: ensureScheduleRecords(account) },
+        draft: toAccountDraft(account),
       })));
-      const refreshed = await accountRepository.listAccounts();
-      setAccounts(refreshed);
-      setDraftAccounts(refreshed.map((account) => ({ ...account })));
-      syncInvestmentAccountOrder(refreshed);
+      applySavedAccounts(saved);
     } catch {
       setSaveError('Funding schedule could not be saved. Try again.');
     } finally {
@@ -743,20 +681,21 @@ export function FundingSchedulePage({
         <h2 className="funding-schedule-summary-heading" id="yearly-aggregate-statistics-heading">
           Yearly Aggregate Statistics
         </h2>
-        <div className="funding-schedule-summary" aria-label="Funding schedule summary">
+        <p className="bank-projection-period" id="funding-schedule-period" aria-live="polite">{period.label}</p>
+        <div className="funding-schedule-summary" aria-label="Funding schedule summary" aria-describedby="funding-schedule-period">
           {[
-            { label: 'All Accounts', total: yearlyMetrics.all, showNet: true, tone: 'all' },
-            { label: 'After-Tax Accounts', total: yearlyMetrics.taxable, showNet: true, tone: 'tax-advantaged' },
-            { label: 'Before-Tax Accounts', total: yearlyMetrics.retirement, showNet: false, tone: 'tax-advantaged' },
-            { label: 'HSA', total: yearlyMetrics.hsa, showNet: false, tone: 'tax-advantaged' },
+            { label: 'All Accounts', total: plannedTotal, showNet: true, tone: 'all' },
+            { label: 'After-Tax Accounts', total: plannedTotalByGroup.get('taxable') ?? 0, showNet: true, tone: 'tax-advantaged' },
+            { label: 'Before-Tax Accounts', total: plannedTotalByGroup.get('retirement') ?? 0, showNet: false, tone: 'tax-advantaged' },
+            { label: 'HSA', total: plannedTotalByGroup.get('hsa') ?? 0, showNet: false, tone: 'tax-advantaged' },
           ].map((metric) => (
             <div className={`funding-schedule-summary-card funding-schedule-summary-card-${metric.tone}`} key={metric.label}>
               <span>{metric.label}</span>
             <strong>{formatMoney(metric.total)}</strong>
             <p>
-              {formatPercent(annualGrossIncome > 0 ? (metric.total / annualGrossIncome) * 100 : undefined)} gross
+              {formatPercent(periodIncome.gross > 0 ? (metric.total / periodIncome.gross) * 100 : undefined)} gross
               {metric.showNet
-                ? ` / ${formatPercent(annualNetIncome > 0 ? (metric.total / annualNetIncome) * 100 : undefined)} net`
+                ? ` / ${formatPercent(periodIncome.net > 0 ? (metric.total / periodIncome.net) * 100 : undefined)} net`
                 : ''}
             </p>
           </div>          ))}
@@ -795,9 +734,9 @@ export function FundingSchedulePage({
         <div className="investment-account-manager-header">
           <div>
             <h2>{activeGroup.label.endsWith('Accounts') ? activeGroup.label : `${activeGroup.label} Accounts`}</h2>
-            <p>
-              {activeGroup.description} Current contributions include January through {projectionMonthsList[currentProjectionMonthIndex]}.
-            </p>
+            <p>{activeGroup.description} {visibleCurrentMonths.length
+              ? `Current contributions include scheduled amounts from ${formatProjectionMonth(visibleCurrentMonths[0])} through ${formatProjectionMonth(visibleCurrentMonths[visibleCurrentMonths.length - 1])}.`
+              : 'All months in this period are upcoming.'}</p>
           </div>
         </div>
 
@@ -805,6 +744,7 @@ export function FundingSchedulePage({
           <button
             className="secondary-action compact-add-action"
             type="button"
+            disabled={isSaving}
             onClick={openCreateAccountModal}
           >
             <span className="material-symbols-outlined" aria-hidden="true">
@@ -822,6 +762,7 @@ export function FundingSchedulePage({
           <div className="investment-account-list compact-investment-list" role="list">
             {activeInvestmentAccounts.map((account) => {
               const brokerage = getBrokerageOption(account.investmentBrokerage);
+              const contributions = contributionsByAccount.get(account.id);
 
               return (
                 <article
@@ -857,9 +798,16 @@ export function FundingSchedulePage({
                     </div>
                   </div>
                   <div className="account-selector-item-right">
-                    <span className="account-selector-item-bal">
-                      Current Contributions: {formatMoney(getAccountCurrentContribution(account, incomeSources, currentProjectionMonthIndex))}
-                    </span>
+                    <div className="investment-account-row-meta">
+                      {visibleCurrentMonths.length ? (
+                        <span className="account-selector-item-bal">
+                          Current Contributions: {formatMoney(contributions?.current ?? 0)}
+                        </span>
+                      ) : null}
+                      <span className="account-selector-item-type">
+                        Planned Contributions: {formatMoney(contributions?.planned ?? 0)}
+                      </span>
+                    </div>
                     <div className="investment-account-actions">
                       {account.investmentAccountType === 'Pension' ? (
                         <button
@@ -876,6 +824,7 @@ export function FundingSchedulePage({
                       <button
                         className="link-button"
                         type="button"
+                        disabled={isSaving}
                         aria-label={`Edit ${account.name}`}
                         onClick={() => openEditAccountModal(account)}
                       >
@@ -886,6 +835,7 @@ export function FundingSchedulePage({
                       <button
                         className="link-button link-button-danger"
                         type="button"
+                        disabled={isSaving}
                         aria-label={`Delete ${account.name}`}
                         onClick={() => void deleteInvestmentAccount(account)}
                       >
@@ -928,7 +878,7 @@ export function FundingSchedulePage({
           {activeGroup.id === 'pension' && selectedPension ? (
             <div className="excel-table-fullwidth" id={`pension-projection-${selectedPension.id}`} role="region" aria-label={`${selectedPension.name} pension projection`}>
               <h3>{selectedPension.name} Projection</h3>
-              <FinanceTable wrapperStyle={{ margin: 0 }} aria-label={`${selectedPension.name} pension projection`}>
+              <FinanceTable wrapperStyle={{ margin: 0 }} aria-label={`${selectedPension.name} pension projection`} aria-describedby="funding-schedule-period">
                 <thead>
                   <tr>
                     <FinanceTableHeaderCell scope="col">Month</FinanceTableHeaderCell>
@@ -939,19 +889,20 @@ export function FundingSchedulePage({
                   </tr>
                 </thead>
                 <tbody>
-                  {pensionProjectionRows.map((row, monthIndex) => (
-                    <tr key={row.month}>
-                      <th className="excel-bold-col" scope="row">{row.month}</th>
+                  {pensionProjectionRows.map((row) => (
+                    <tr key={row.dateCode} className={getProjectionRowClass(row.dateCode, currentMonthCode)} aria-current={row.dateCode === currentMonthCode ? 'date' : undefined}>
+                      <th className="excel-bold-col" scope="row">{row.name}</th>
                       <td><FinanceMoneyCellValue formatValue={formatMoney} value={row.startingAmount} /></td>
                       <td><FinanceMoneyCellValue formatValue={formatMoney} value={row.growthAmount} /></td>
                       <td>
                         <FinanceMoneyCellInput
-                          aria-label={`${selectedPension.name} ${row.month} contribution`}
-                          focusId={`pension-${selectedPension.id}-${monthIndex}`}
+                          aria-label={`${selectedPension.name} ${row.name} contribution`}
+                          focusId={`pension-${selectedPension.id}-${row.dateCode}`}
+                          disabled={isSaving || !isOpenInMonth(selectedPension, row.dateCode)}
                           formatValue={formatMoney}
                           value={row.contribution}
                           onValueChange={(nextValue) =>
-                            updatePensionContribution(selectedPension.id, row.month, nextValue)
+                            updatePensionContribution(selectedPension.id, row, nextValue)
                           }
                         />
                       </td>
@@ -963,7 +914,7 @@ export function FundingSchedulePage({
             </div>
           ) : (
           <div className="excel-table-fullwidth">
-            <FinanceTable wrapperStyle={{ margin: 0 }}>
+            <FinanceTable wrapperStyle={{ margin: 0 }} aria-label={`${activeGroup.label} funding schedule`} aria-describedby="funding-schedule-period">
               <thead>
                 <tr>
                   <FinanceTableHeaderCell>Month</FinanceTableHeaderCell>
@@ -1009,32 +960,23 @@ export function FundingSchedulePage({
                 </tr>
               </thead>
               <tbody>
-                {projectionMonthsList.map((month, monthIndex) => {
+                {scheduleMonths.map((month, monthIndex) => {
+                  const { name, dateCode } = month;
                   const available = checkingAccounts.reduce(
-                    (sum, account) => sum + getRecordForMonth(account, month).invest,
+                    (sum, account) => sum + getScheduledInvestment(account, dateCode),
                     0,
                   );
                   const assignedNonPayroll = nonPayrollInvestmentAccounts.reduce(
-                    (sum, account) => sum + getRecordForMonth(account, month).invest,
+                    (sum, account) => sum + getScheduledInvestment(account, dateCode),
                     0,
                   );
-                  const activeGroupTotal = getScopeContribution(
-                    activeInvestmentAccounts,
-                    month,
-                    incomeSources,
-                    'all',
-                  );
+                  const activeGroupTotal = getTotalContribution(activeInvestmentAccounts, dateCode, incomeSources);
                   const remaining = available - assignedNonPayroll;
-                  const rowClass =
-                    monthIndex === currentProjectionMonthIndex
-                      ? 'excel-row-current'
-                      : monthIndex > currentProjectionMonthIndex
-                        ? 'excel-row-forecast'
-                        : 'excel-row-actual';
+                  const monthlyIncome = monthlyIncomeByDate.get(dateCode) ?? { gross: 0, net: 0 };
 
                   return (
-                    <tr key={month} className={rowClass}>
-                      <td className="excel-bold-col">{month}</td>
+                    <tr key={dateCode} className={getProjectionRowClass(dateCode, currentMonthCode)} aria-current={dateCode === currentMonthCode ? 'date' : undefined}>
+                      <th className="excel-bold-col" scope="row">{name}</th>
                       {showsBudgetColumn ? (
                         <td>
                           <span className="excel-cell-val excel-bold-col">
@@ -1043,28 +985,19 @@ export function FundingSchedulePage({
                         </td>
                       ) : null}
                       {activeInvestmentAccounts.flatMap((account) => {
-                        const payrollAccount = isPayrollDeductible(account);
-                        const monthlyContribution =
-                          payrollAccount ? (account.yearlyContribution || 0) / 12 : 0;
-                        const monthlyMatch =
-                          payrollAccount
-                            ? calculateEmployerMatch(account, incomeSources, month)
-                            : 0;
-                        const value = getRecordForMonth(account, month).invest;
-
-                        if (payrollAccount) {
+                        if (isPayrollDeductible(account)) {
                           return [
                             <td key={`${account.id}-employee`}>
                               <FinanceMoneyCellValue
                                 className="excel-bold-col"
                                 formatValue={formatMoney}
-                                value={monthlyContribution}
+                                value={getEmployeeContribution(account, dateCode)}
                               />
                             </td>,
                             <td key={`${account.id}-employer`}>
                               <FinanceMoneyCellValue
                                 formatValue={formatMoney}
-                                value={monthlyMatch}
+                                value={calculateEmployerMatch(account, incomeSources, dateCode)}
                               />
                             </td>,
                           ];
@@ -1073,22 +1006,23 @@ export function FundingSchedulePage({
                         return [
                           <td key={account.id}>
                               <FinanceMoneyCellInput
-                                aria-label={`${account.name} ${month} allocation`}
-                                fillDownLabel={`Auto-populate ${account.name} from ${month} down`}
-                                focusId={`investment-${account.id}-${monthIndex}`}
+                                aria-label={`${account.name} ${name} allocation`}
+                                fillDownLabel={`Auto-populate ${account.name} from ${name} down`}
+                                focusId={`investment-${account.id}-${dateCode}`}
                                 formatValue={formatMoney}
-                                value={value}
+                                value={getScheduledInvestment(account, dateCode)}
+                                disabled={isSaving || !isOpenInMonth(account, dateCode)}
                                 onFillDown={(nextValue) =>
-                                  fillDownNonPayrollAllocation(
+                                  updateNonPayrollAllocation(
                                     account.id,
-                                    monthIndex,
+                                    scheduleMonths.slice(monthIndex),
                                     nextValue,
                                   )
                                 }
                                 onValueChange={(nextValue) =>
                                   updateNonPayrollAllocation(
                                     account.id,
-                                    month,
+                                    [month],
                                     nextValue,
                                   )
                                 }
@@ -1097,8 +1031,8 @@ export function FundingSchedulePage({
                         ];
                       })}
                       <td><span className="excel-cell-val excel-bold-col">{formatMoney(activeGroupTotal)}</span></td>
-                      <td><span className="excel-cell-val">{formatPercent(monthlyGrossIncome > 0 ? (activeGroupTotal / monthlyGrossIncome) * 100 : undefined)}</span></td>
-                      <td><span className="excel-cell-val">{formatPercent(monthlyNetIncome > 0 && activeGroup.id !== 'retirement' && activeGroup.id !== 'hsa' ? (activeGroupTotal / monthlyNetIncome) * 100 : undefined)}</span></td>
+                      <td><span className="excel-cell-val">{formatPercent(monthlyIncome.gross > 0 ? (activeGroupTotal / monthlyIncome.gross) * 100 : undefined)}</span></td>
+                      <td><span className="excel-cell-val">{formatPercent(monthlyIncome.net > 0 && activeGroup.id !== 'retirement' && activeGroup.id !== 'hsa' ? (activeGroupTotal / monthlyIncome.net) * 100 : undefined)}</span></td>
                       {showsRemainingColumn ? (
                         <td>
                           <span
@@ -1241,7 +1175,6 @@ export function FundingSchedulePage({
                 </div>
               </label>
 
-              {accountDraft.investmentAccountType !== 'Pension' ? (
               <label className="field">
                 <span>Start Month</span>
                 <input
@@ -1255,7 +1188,6 @@ export function FundingSchedulePage({
                   }
                 />
               </label>
-              ) : null}
 
               <label className="field">
                 <span>{accountDraft.investmentAccountType === 'Pension' ? 'Annual Growth (%)' : 'Yield / APY (%)'}</span>

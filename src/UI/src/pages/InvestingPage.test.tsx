@@ -7,6 +7,7 @@ import { createMockAccountRepository } from '../domain/accountRepository';
 import type { HoldingRepository } from '../domain/holdingRepository';
 import { createMockHoldingRepository } from '../domain/holdingRepository';
 import { createMockIncomeSourceRepository } from '../domain/incomeSourceRepository';
+import { createDefaultRetirementPlan } from '../domain/retirementPlan';
 import { InvestingPage } from './InvestingPage';
 
 describe('InvestingPage', () => {
@@ -72,6 +73,56 @@ describe('InvestingPage', () => {
     expect(
       screen.getByText('Model long-term targets, timelines, and retirement readiness.'),
     ).toBeInTheDocument();
+  });
+
+  it('keeps one timeframe across Investing tabs and displays retirement estimates at their annual resolution', async () => {
+    vi.setSystemTime(new Date(2026, 10, 29, 12));
+    const user = userEvent.setup();
+    const retirementPlanRepository = {
+      get: async () => ({ ...createDefaultRetirementPlan(), annualRoiPercent: 5 }),
+      put: vi.fn(),
+    };
+    render(
+      <InvestingPage
+        accountRepository={createMockAccountRepository({ initialAccounts: investmentAccounts })}
+        holdingRepository={createMockHoldingRepository()}
+        incomeRepository={createMockIncomeSourceRepository()}
+        retirementPlanRepository={retirementPlanRepository}
+      />,
+    );
+    const switchControl = screen.getByRole('switch', { name: 'Rolling year' });
+    expect(switchControl).not.toBeChecked();
+    await user.click(screen.getByRole('button', { name: 'Next year' }));
+    expect(await screen.findByText('Calendar year 2027')).toBeInTheDocument();
+    await user.tab();
+    expect(switchControl).toHaveFocus();
+    await user.keyboard(' ');
+    expect(switchControl).toBeChecked();
+    expect(switchControl).toHaveFocus();
+
+    await user.click(screen.getByRole('tab', { name: 'Passive Income' }));
+    expect(switchControl).toBeChecked();
+    expect((await screen.findAllByText('Rolling year · May 2026–Apr 2027')).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole('tab', { name: 'Retirement Planning' }));
+    const yearsShown = await screen.findByRole('combobox', { name: 'Years shown' });
+    expect(yearsShown).toHaveValue('selected');
+    expect(screen.getByText(/Annual estimates for the calendar years in this window/)).toBeInTheDocument();
+    expect(screen.getByRole('rowheader', { name: '2026' })).toBeInTheDocument();
+    expect(screen.getByRole('rowheader', { name: '2027' })).toBeInTheDocument();
+    expect(screen.queryByRole('rowheader', { name: '2028' })).not.toBeInTheDocument();
+    const chart = screen.getByRole('figure', { name: /Estimated total portfolio by age/ });
+    expect(chart).toHaveAccessibleName(/Full plan 2026/);
+    await user.selectOptions(yearsShown, 'full');
+    expect(screen.getByRole('rowheader', { name: '2028' })).toBeInTheDocument();
+    await user.selectOptions(yearsShown, 'selected');
+    await user.click(switchControl);
+    expect(screen.getByRole('rowheader', { name: '2027' })).toBeInTheDocument();
+    expect(screen.queryByRole('rowheader', { name: '2026' })).not.toBeInTheDocument();
+    expect(chart).toHaveAccessibleName(/Full plan 2026/);
+    await user.dblClick(screen.getByRole('button', { name: 'Previous year' }));
+    expect(screen.getByText('No annual projection falls within this timeframe.')).toBeInTheDocument();
+    expect(chart).toHaveAccessibleName(/Full plan 2026/);
+    expect(retirementPlanRepository.put).not.toHaveBeenCalled();
   });
 
   it('adds a searched security to investment accounts', async () => {
@@ -534,12 +585,10 @@ describe('InvestingPage', () => {
     expect(await screen.findByText('VTI dividends were updated with stub data.')).toBeInTheDocument();
     expect(refresh).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole('tab', { name: 'Passive Income' }));
-    const year = await screen.findByRole('combobox', { name: 'Distribution year' });
-    expect(year).toHaveValue('2026');
-    expect(screen.getByRole('button', { name: /Nov, 1 payment, \$4.15, announced/ })).toBeInTheDocument();
-    await userEvent.selectOptions(year, '2025');
+    expect(await screen.findByRole('button', { name: /Nov, 1 payment, \$4.15, announced/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Previous year' }));
     expect(screen.getByRole('button', { name: /Feb, 1 payment, \$3.80, actual/ })).toBeInTheDocument();
-    await userEvent.selectOptions(year, '2027');
+    await userEvent.dblClick(screen.getByRole('button', { name: 'Next year' }));
     const projected = screen.getByRole('button', { name: /Feb, 1 payment, \$3.98, projected/ });
     await userEvent.click(projected);
     expect(screen.getByText('Projected · Income')).toBeInTheDocument();
@@ -565,13 +614,12 @@ describe('InvestingPage', () => {
     vi.spyOn(repository, 'listHoldings').mockResolvedValue([holding]);
     render(<InvestingPage accountRepository={createMockAccountRepository({ initialAccounts: investmentAccounts })} holdingRepository={repository} incomeRepository={createMockIncomeSourceRepository()} />);
     await userEvent.click(screen.getByRole('tab', { name: 'Passive Income' }));
-    const year = await screen.findByRole('combobox', { name: 'Distribution year' });
-    expect(screen.getByRole('button', { name: /Feb, 0 payments/ })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Feb, 0 payments/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Sep, 1 payment, \$20.00, announced/ })).toBeInTheDocument();
-    await userEvent.selectOptions(year, '2026');
+    await userEvent.click(screen.getByRole('button', { name: 'Next year' }));
     expect(screen.getByRole('button', { name: /Aug, 1 payment, \$40.00, announced/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Feb, 0 payments/ })).toBeInTheDocument();
-    await userEvent.selectOptions(year, '2024');
+    await userEvent.dblClick(screen.getByRole('button', { name: 'Previous year' }));
     await userEvent.click(screen.getByRole('button', { name: /Feb, 1 payment, \$10.00, actual/ }));
     expect(screen.getByText('2024-02-29')).toBeInTheDocument();
     expect(screen.getByText('User-entered')).toBeInTheDocument();
