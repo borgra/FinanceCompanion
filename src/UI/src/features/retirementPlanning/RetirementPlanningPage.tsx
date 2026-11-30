@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FinanceTable } from '../../components/FinanceTable';
 import type { AccountRepository } from '../../domain/accountRepository';
 import type { HoldingRepository } from '../../domain/holdingRepository';
-import { type ProjectionPeriod, yearOf } from '../../domain/projectionPeriod';
 import { createDefaultRetirementPlan, type RetirementPlan } from '../../domain/retirementPlan';
 import type { RetirementPlanRepository } from '../../domain/retirementPlanRepository';
 import {
@@ -18,7 +17,6 @@ type Props = {
   accountRepository: AccountRepository;
   holdingRepository: HoldingRepository;
   retirementPlanRepository: RetirementPlanRepository;
-  period?: ProjectionPeriod;
   onAddHoldings?: () => void;
 };
 
@@ -83,7 +81,7 @@ function AssumptionGroup({ title, children, className = '', open, onOpenChange }
   );
 }
 
-export function RetirementPlanningPage({ accountRepository, holdingRepository, retirementPlanRepository, period, onAddHoldings }: Props) {
+export function RetirementPlanningPage({ accountRepository, holdingRepository, retirementPlanRepository, onAddHoldings }: Props) {
   const [plan, setPlan] = useState(createDefaultRetirementPlan);
   const [valuation, setValuation] = useState<ValuationSnapshot>();
   const [result, setResult] = useState<ProjectionResult>();
@@ -92,7 +90,6 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
   const [message, setMessage] = useState('');
   const [stale, setStale] = useState(false);
   const [detailRow, setDetailRow] = useState<ProjectionRow>();
-  const [showFullPlan, setShowFullPlan] = useState(false);
   const [openPanels, setOpenPanels] = useState<Record<AssumptionPanelId, boolean>>(initialOpenPanels);
   const resultsHeading = useRef<HTMLHeadingElement>(null);
   const errorSummary = useRef<HTMLDivElement>(null);
@@ -217,14 +214,9 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
     ...(plan.socialSecurity.enabled ? [`Social Security starts at age ${plan.socialSecurity.claimAge}`] : []),
     ...plan.expenseChanges.map((change) => `${change.label?.trim() || 'Expense change'} at age ${change.age}: ${change.percentChange}%`),
   ];
-  const selectedYears = new Set(period?.months.map(({ dateCode }) => yearOf(dateCode)));
-  const useSelectedYears = Boolean(period && !showFullPlan);
-  const allRows = result?.rows ?? [];
-  const detailRows = useSelectedYears ? allRows.filter((row) => selectedYears.has(row.year)) : allRows;
-  const planYearRange = allRows.length ? `${allRows[0].year}–${allRows[allRows.length - 1].year}` : '';
-  const contributionRows = detailRows.filter((row) => row.age < plan.retirementAge);
-  const bridgeRows = detailRows.filter((row) => row.age >= plan.retirementAge && row.age < 60);
-  const standardRetirementRows = detailRows.filter((row) => row.age >= Math.max(plan.retirementAge, 60));
+  const contributionRows = result?.rows.filter((row) => row.age < plan.retirementAge) ?? [];
+  const bridgeRows = result?.rows.filter((row) => row.age >= plan.retirementAge && row.age < 60) ?? [];
+  const standardRetirementRows = result?.rows.filter((row) => row.age >= Math.max(plan.retirementAge, 60)) ?? [];
 
   return (
     <div className="retirement-planner">
@@ -332,44 +324,14 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
                 {result.excludedHsa > 0 && <p>{currency.format(result.excludedHsa)} HSA excluded from spending.</p>}
               </div>
               <figure className="retirement-chart" aria-labelledby="projection-chart-caption">
-                <figcaption id="projection-chart-caption">
-                  Estimated total portfolio by age with plan milestones.
-                  {period ? ` Full plan ${planYearRange}.` : ''}
-                </figcaption>
+                <figcaption id="projection-chart-caption">Estimated total portfolio by age with plan milestones.</figcaption>
                 <div className="retirement-chart-plot">
                   <div className="retirement-chart-axis" aria-hidden="true"><span>{currency.format(chartMaximum)}</span><span>{currency.format(chartMaximum / 2)}</span><span>$0</span></div>
-                  <div className="retirement-chart-bars" aria-hidden="true">{result.rows.map((row) => (
-                    <span
-                      key={row.age}
-                      className={row.unmetNeed ? 'has-gap' : undefined}
-                      data-in-selected-period={useSelectedYears && selectedYears.has(row.year) ? 'true' : undefined}
-                      style={{ height: `${Math.max(2, row.totalEnd / chartMaximum * 100)}%` }}
-                      title={`${row.year} · Age ${row.age}: ${currency.format(row.totalEnd)}`}
-                    />
-                  ))}</div>
+                  <div className="retirement-chart-bars" aria-hidden="true">{result.rows.map((row) => <span key={row.age} className={row.unmetNeed ? 'has-gap' : ''} style={{ height: `${Math.max(2, row.totalEnd / chartMaximum * 100)}%` }} title={`Age ${row.age}: ${currency.format(row.totalEnd)}`} />)}</div>
                 </div>
                 <ul className="retirement-chart-markers" aria-label="Projection milestones">{markers.map((marker) => <li key={marker}>{marker}</li>)}</ul>
               </figure>
-              {period ? (
-                <div className="retirement-detail-toolbar">
-                  <div>
-                    <h3>Annual projection details</h3>
-                    <p aria-live="polite">
-                      {showFullPlan ? `Full plan · ${planYearRange}` : period.label}
-                      {useSelectedYears && period.mode === 'rolling' ? ' · Annual estimates for the calendar years in this window' : ''}
-                    </p>
-                  </div>
-                  <label className="field">
-                    <span>Years shown</span>
-                    <select value={showFullPlan ? 'full' : 'selected'} onChange={(event) => setShowFullPlan(event.target.value === 'full')}>
-                      <option value="selected">Selected timeframe</option>
-                      <option value="full">Full plan</option>
-                    </select>
-                  </label>
-                </div>
-              ) : null}
-              {useSelectedYears && !detailRows.length ? <p role="status">No annual projection falls within this timeframe.</p> : null}
-              {(!useSelectedYears || contributionRows.length > 0) && <section className="retirement-phase" aria-labelledby="contribution-years-title">
+              <section className="retirement-phase" aria-labelledby="contribution-years-title">
                 <h3 id="contribution-years-title">Contribution years</h3>
                 <p>Both accounts compound before retirement. Contributions are added after annual growth.</p>
                 <div className="retirement-table-wrap">
@@ -379,8 +341,8 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
                     <tbody>{contributionRows.length ? contributionRows.map((row) => <tr key={row.year}><th scope="row">{row.year}</th><td>{row.age}</td><td>{currency.format(row.startTaxable)}</td><td>{currency.format(row.taxableContribution)}</td><td>{currency.format(row.taxableGrowth)}</td><td>{currency.format(row.endTaxable)}</td><td>{currency.format(row.startRetirement)}</td><td>{currency.format(row.retirementContribution)}</td><td>{currency.format(row.retirementGrowth)}</td><td>{currency.format(row.endRetirement)}</td><td>{currency.format(row.totalEnd)}</td></tr>) : <tr><td colSpan={11}>No contribution years in this plan.</td></tr>}</tbody>
                   </FinanceTable>
                 </div>
-              </section>}
-              {(!useSelectedYears || bridgeRows.length > 0) && <section className="retirement-phase" aria-labelledby="bridge-retirement-years-title">
+              </section>
+              <section className="retirement-phase" aria-labelledby="bridge-retirement-years-title">
                 <h3 id="bridge-retirement-years-title">Retirement years before age 60</h3>
                 <p>Taxable assets fund withdrawals in this bridge period; retirement assets continue compounding.</p>
                 <div className="retirement-table-wrap">
@@ -390,8 +352,8 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
                     <tbody>{bridgeRows.length ? bridgeRows.map((row) => <tr key={row.year} className={row.unmetNeed ? 'projection-gap' : undefined}><th scope="row">{row.year}</th><td>{row.age}</td><td>{currency.format(row.startTaxable)}</td><td>{currency.format(row.taxableWithdrawal)}</td><td>{currency.format(row.endTaxable)}</td><td>{currency.format(row.endRetirement)}</td><td>{currency.format(row.unmetNeed)}</td><td><button type="button" className="text-action" onClick={(event) => showDetails(row, event.currentTarget)} aria-label={`Show calculation details for age ${row.age}`}>Details</button></td></tr>) : <tr><td colSpan={8}>No retirement years before age 60 apply to this plan.</td></tr>}</tbody>
                   </FinanceTable>
                 </div>
-              </section>}
-              {(!useSelectedYears || standardRetirementRows.length > 0) && <section className="retirement-phase" aria-labelledby="standard-retirement-years-title">
+              </section>
+              <section className="retirement-phase" aria-labelledby="standard-retirement-years-title">
                 <h3 id="standard-retirement-years-title">Retirement years from age 60</h3>
                 <p>Taxable assets are used first, then retirement assets fund any remaining withdrawal need.</p>
                 <div className="retirement-table-wrap">
@@ -401,12 +363,12 @@ export function RetirementPlanningPage({ accountRepository, holdingRepository, r
                     <tbody>{standardRetirementRows.length ? standardRetirementRows.map((row) => <tr key={row.year} className={row.unmetNeed ? 'projection-gap' : undefined}><th scope="row">{row.year}</th><td>{row.age}</td><td>{currency.format(row.startTaxable)}</td><td>{currency.format(row.taxableGrowth)}</td><td>{currency.format(row.endTaxable)}</td><td>{currency.format(row.startRetirement)}</td><td>{currency.format(row.retirementGrowth)}</td><td>{currency.format(row.endRetirement)}</td><td>{currency.format(row.socialSecurity)}</td><td>{currency.format(row.totalWithdrawal)}</td><td>{currency.format(row.totalEnd)}</td><td>{statusText(row.status)}</td><td><button type="button" className="text-action" onClick={(event) => showDetails(row, event.currentTarget)} aria-label={`Show calculation details for age ${row.age}`}>Details</button></td></tr>) : <tr><td colSpan={13}>No retirement years from age 60 apply to this plan.</td></tr>}</tbody>
                   </FinanceTable>
                 </div>
-              </section>}
+              </section>
               <div className="retirement-mobile-cards" aria-label="Annual projection details">{[
                 { title: 'Contribution years', rows: contributionRows },
                 { title: 'Retirement years before age 60', rows: bridgeRows },
                 { title: 'Retirement years from age 60', rows: standardRetirementRows },
-              ].filter((phase) => !useSelectedYears || phase.rows.length > 0).map((phase) => <section key={phase.title} className="retirement-mobile-phase"><h3>{phase.title}</h3>{phase.rows.length ? phase.rows.map((row) => <details key={row.year}><summary>{row.year} · Age {row.age} · {statusText(row.status)}</summary><p>Starting taxable: {currency.format(row.startTaxable)}</p><p>Starting retirement: {currency.format(row.startRetirement)}</p><p>Taxable contribution: {currency.format(row.taxableContribution)}</p><p>Retirement contribution: {currency.format(row.retirementContribution)}</p>{row.age >= plan.retirementAge && <><p>Social Security: {currency.format(row.socialSecurity)}</p><p>Planned withdrawal: {currency.format(row.expense)}</p><p>Taxable withdrawal: {currency.format(row.taxableWithdrawal)}</p><p>Retirement withdrawal: {currency.format(row.retirementWithdrawal)}</p><p>Total withdrawal: {currency.format(row.totalWithdrawal)}</p></>}<p>Taxable growth: {currency.format(row.taxableGrowth)}</p><p>Retirement growth: {currency.format(row.retirementGrowth)}</p><p>Ending taxable: {currency.format(row.endTaxable)}</p><p>Ending retirement: {currency.format(row.endRetirement)}</p><p>Ending total: {currency.format(row.totalEnd)}</p><p>Status: {statusText(row.status)}</p><p>Funding gap: {currency.format(row.unmetNeed)}</p>{row.age >= plan.retirementAge && <button type="button" className="text-action" onClick={(event) => showDetails(row, event.currentTarget)}>Calculation details</button>}</details>) : <p>No years in this phase.</p>}</section>)}</div>
+              ].map((phase) => <section key={phase.title} className="retirement-mobile-phase"><h3>{phase.title}</h3>{phase.rows.length ? phase.rows.map((row) => <details key={row.year}><summary>{row.year} · Age {row.age} · {statusText(row.status)}</summary><p>Starting taxable: {currency.format(row.startTaxable)}</p><p>Starting retirement: {currency.format(row.startRetirement)}</p><p>Taxable contribution: {currency.format(row.taxableContribution)}</p><p>Retirement contribution: {currency.format(row.retirementContribution)}</p>{row.age >= plan.retirementAge && <><p>Social Security: {currency.format(row.socialSecurity)}</p><p>Planned withdrawal: {currency.format(row.expense)}</p><p>Taxable withdrawal: {currency.format(row.taxableWithdrawal)}</p><p>Retirement withdrawal: {currency.format(row.retirementWithdrawal)}</p><p>Total withdrawal: {currency.format(row.totalWithdrawal)}</p></>}<p>Taxable growth: {currency.format(row.taxableGrowth)}</p><p>Retirement growth: {currency.format(row.retirementGrowth)}</p><p>Ending taxable: {currency.format(row.endTaxable)}</p><p>Ending retirement: {currency.format(row.endRetirement)}</p><p>Ending total: {currency.format(row.totalEnd)}</p><p>Status: {statusText(row.status)}</p><p>Funding gap: {currency.format(row.unmetNeed)}</p>{row.age >= plan.retirementAge && <button type="button" className="text-action" onClick={(event) => showDetails(row, event.currentTarget)}>Calculation details</button>}</details>) : <p>No years in this phase.</p>}</section>)}</div>
             </>
           )}
           <details className="methodology"><summary>Methodology and limitations</summary><p>Before retirement, each account uses: starting amount × (1 + ROI) + contribution. During retirement, withdrawals reduce principal before growth. Taxable funds are used first. Retirement funds are unavailable through age 59 and available starting at 60.</p><p>Excluded: taxes, Roth/traditional treatment, RMDs, early-withdrawal exceptions, inflation, Monte Carlo, pensions, spouses, Medicare, recommendations, and automated Social Security estimates.</p></details>

@@ -75,7 +75,7 @@ describe('InvestingPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('keeps one timeframe across Investing tabs and displays retirement estimates at their annual resolution', async () => {
+  it('preserves the Investing timeframe while Retirement Planning always shows the full projection', async () => {
     vi.setSystemTime(new Date(2026, 10, 29, 12));
     const user = userEvent.setup();
     const retirementPlanRepository = {
@@ -104,25 +104,21 @@ describe('InvestingPage', () => {
     expect(switchControl).toBeChecked();
     expect((await screen.findAllByText('Rolling year · May 2026–Apr 2027')).length).toBeGreaterThan(0);
     await user.click(screen.getByRole('tab', { name: 'Retirement Planning' }));
-    const yearsShown = await screen.findByRole('combobox', { name: 'Years shown' });
-    expect(yearsShown).toHaveValue('selected');
-    expect(screen.getByText(/Annual estimates for the calendar years in this window/)).toBeInTheDocument();
+    expect(await screen.findByRole('figure', { name: /Estimated total portfolio by age/ })).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Rolling year' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Previous year' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Next year' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Years shown' })).not.toBeInTheDocument();
     expect(screen.getByRole('rowheader', { name: '2026' })).toBeInTheDocument();
-    expect(screen.getByRole('rowheader', { name: '2027' })).toBeInTheDocument();
-    expect(screen.queryByRole('rowheader', { name: '2028' })).not.toBeInTheDocument();
-    const chart = screen.getByRole('figure', { name: /Estimated total portfolio by age/ });
-    expect(chart).toHaveAccessibleName(/Full plan 2026/);
-    await user.selectOptions(yearsShown, 'full');
-    expect(screen.getByRole('rowheader', { name: '2028' })).toBeInTheDocument();
-    await user.selectOptions(yearsShown, 'selected');
-    await user.click(switchControl);
-    expect(screen.getByRole('rowheader', { name: '2027' })).toBeInTheDocument();
-    expect(screen.queryByRole('rowheader', { name: '2026' })).not.toBeInTheDocument();
-    expect(chart).toHaveAccessibleName(/Full plan 2026/);
-    await user.dblClick(screen.getByRole('button', { name: 'Previous year' }));
-    expect(screen.getByText('No annual projection falls within this timeframe.')).toBeInTheDocument();
-    expect(chart).toHaveAccessibleName(/Full plan 2026/);
+    expect(screen.getByRole('rowheader', { name: '2090' })).toBeInTheDocument();
     expect(retirementPlanRepository.put).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('tab', { name: 'Funding Schedule' }));
+    const restoredSwitch = screen.getByRole('switch', { name: 'Rolling year' });
+    expect(restoredSwitch).toBeChecked();
+    expect(await screen.findByText('Rolling year · May 2026–Apr 2027')).toBeInTheDocument();
+    await user.click(restoredSwitch);
+    expect(await screen.findByText('Calendar year 2027')).toBeInTheDocument();
   });
 
   it('adds a searched security to investment accounts', async () => {

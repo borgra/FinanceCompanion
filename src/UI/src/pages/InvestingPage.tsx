@@ -91,7 +91,10 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
         </div>
       </header>
 
-      <section className="toolbar projection-toolbar" aria-label="Investing sections and timeframe">
+      <section
+        className="toolbar projection-toolbar"
+        aria-label={activeSection.id === 'retirement-planning' ? 'Investing sections' : 'Investing sections and timeframe'}
+      >
         <div className="filter-tabs" role="tablist" aria-label="Investing sections">
           {investingSections.map((section) => (
             <button
@@ -111,14 +114,16 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
             </button>
           ))}
         </div>
-        <ProjectionPeriodControls
-          period={period}
-          onCalendarYearChange={setCalendarYear}
-          onToggle={() => {
-            refreshCurrentMonth();
-            setPeriodMode((current) => current === 'calendar' ? 'rolling' : 'calendar');
-          }}
-        />
+        {activeSection.id !== 'retirement-planning' ? (
+          <ProjectionPeriodControls
+            period={period}
+            onCalendarYearChange={setCalendarYear}
+            onToggle={() => {
+              refreshCurrentMonth();
+              setPeriodMode((current) => current === 'calendar' ? 'rolling' : 'calendar');
+            }}
+          />
+        ) : null}
       </section>
 
       {activeSection.id === 'funding-schedule' ? (
@@ -163,7 +168,6 @@ export function InvestingPage({ accountRepository, holdingRepository, incomeRepo
             accountRepository={accountRepository}
             holdingRepository={holdingRepository}
             retirementPlanRepository={resolvedRetirementPlanRepository}
-            period={period}
             onAddHoldings={() => setActiveSectionId('holdings')}
           />
           <p className="sr-only">{activeSection.description}</p>

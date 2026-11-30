@@ -4730,11 +4730,6 @@ button.security-result:hover {
   outline: 1px solid var(--md-sys-color-error);
 }
 
-.retirement-chart-bars span[data-in-selected-period='true'] {
-  outline: 2px solid var(--md-sys-color-on-surface);
-  outline-offset: 1px;
-}
-
 .retirement-chart-markers {
   display: flex;
   flex-wrap: wrap;
@@ -4762,26 +4757,6 @@ button.security-result:hover {
   display: grid;
   gap: 9px;
   margin-top: 22px;
-}
-
-.retirement-detail-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px 20px;
-  margin-top: 22px;
-}
-
-.retirement-detail-toolbar h3 {
-  margin: 0;
-  font-size: 0.95rem;
-}
-
-.retirement-detail-toolbar p {
-  margin: 4px 0 0;
-  color: var(--md-sys-color-on-surface-variant);
-  font-size: 0.8rem;
 }
 
 .retirement-phase > h3,
