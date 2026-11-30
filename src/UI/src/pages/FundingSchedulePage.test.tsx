@@ -479,7 +479,112 @@ describe('FundingSchedulePage', () => {
     });
   });
 
-  it('uses the opening month and dated employer pay for contributions and income percentages', async () => {
+  it('persists an HSA contribution change and applies it in calendar and rolling periods', async () => {
+    const hsa = account({
+      id: 'hsa',
+      name: 'Health HSA',
+      type: 'Investment',
+      investmentAccountType: 'HSA',
+      yearlyContribution: 4400,
+    });
+    const accountRepository = createMockAccountRepository({ initialAccounts: [hsa] });
+    const incomeRepository = createMockIncomeSourceRepository({ initialSources: [] });
+    const page = (year: number, mode: 'calendar' | 'rolling' = 'calendar') => (
+      <FundingSchedulePage accountRepository={accountRepository} incomeRepository={incomeRepository}
+        period={createProjectionPeriod('2026-11', year, mode)} />
+    );
+    const { rerender } = render(page(2026));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'HSA' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Health HSA' }));
+
+    const dialog = within(screen.getByRole('dialog', { name: 'Edit Account' }));
+    expect(dialog.getByLabelText('Default Yearly Contribution')).toHaveValue('4400');
+    await user.click(dialog.getByRole('button', { name: 'Add Contribution Change' }));
+    const change = within(dialog.getByRole('group', { name: 'Contribution change 1' }));
+    const year = change.getByLabelText('Effective Year');
+    expect(year).toHaveFocus();
+    await user.type(year, '2027');
+    await user.type(change.getByLabelText('Annual Amount'), '9,000');
+    await user.click(dialog.getByRole('button', { name: 'Save Account' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect((await accountRepository.listAccounts())[0]).toMatchObject({
+      yearlyContribution: 4400,
+      yearlyContributionChanges: { 2027: 9000 },
+    });
+
+    expect(screen.getByText('Planned Contributions: $4,400.00')).toBeInTheDocument();
+    rerender(page(2027));
+    expect(screen.getByText('Planned Contributions: $9,000.00')).toBeInTheDocument();
+    rerender(page(2028));
+    expect(screen.getByText('Planned Contributions: $9,000.00')).toBeInTheDocument();
+    rerender(page(2026, 'rolling'));
+    expect(screen.getByText(/\$4,400\.00 for 2026, \$9,000\.00 for 2027/)).toBeInTheDocument();
+    expect(screen.getByText('Planned Contributions: $5,933.33')).toBeInTheDocument();
+    const employeeAmount = (month: string) => within(screen.getByRole('rowheader', { name: month }).closest('tr')!)
+      .getAllByRole('cell')[0];
+    expect(employeeAmount('Dec-26')).toHaveTextContent('$366.67');
+    expect(employeeAmount('Jan-27')).toHaveTextContent('$750.00');
+  });
+
+  it('validates contribution changes and supports zero and removing saved years', async () => {
+    const payroll = account({
+      id: 'payroll',
+      name: 'Company 401k',
+      type: 'Investment',
+      investmentAccountType: '401k',
+      yearlyContribution: 2400,
+      yearlyContributionChanges: { 2027: 12000 },
+    });
+    const accountRepository = createMockAccountRepository({ initialAccounts: [payroll] });
+    const incomeRepository = createMockIncomeSourceRepository({ initialSources: [] });
+    render(<FundingSchedulePage accountRepository={accountRepository} incomeRepository={incomeRepository}
+      period={createProjectionPeriod('2026-11', 2028)} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'Before-Tax Accounts' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Company 401k' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Edit Account' }));
+    const add = dialog.getByRole('button', { name: 'Add Contribution Change' });
+    const save = dialog.getByRole('button', { name: 'Save Account' });
+    await user.click(add);
+
+    const change = within(dialog.getByRole('group', { name: 'Contribution change 2' }));
+    const year = change.getByLabelText('Effective Year');
+    const amount = change.getByLabelText('Annual Amount');
+    await user.click(save);
+    expect(year).toHaveFocus();
+    expect(year).toHaveAccessibleDescription('Enter a four-digit effective year.');
+    await user.type(year, '2027');
+    await user.click(save);
+    expect(year).toHaveAccessibleDescription('A contribution change already exists for 2027.');
+
+    await user.clear(year);
+    await user.type(year, '2028');
+    await user.type(amount, '1.001');
+    await user.click(save);
+    expect(amount).toHaveFocus();
+    expect(amount).toHaveAttribute('aria-invalid', 'true');
+    expect((await accountRepository.listAccounts())[0].yearlyContributionChanges).toEqual({ 2027: 12000 });
+
+    await user.clear(amount);
+    await user.type(amount, '0');
+    await user.click(save);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect((await accountRepository.listAccounts())[0].yearlyContributionChanges).toEqual({ 2027: 12000, 2028: 0 });
+    expect(screen.getByText(/\$0\.00 yearly/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edit Company 401k' }));
+    const reopened = within(screen.getByRole('dialog', { name: 'Edit Account' }));
+    await user.click(reopened.getByRole('button', { name: 'Remove contribution change 2' }));
+    expect(reopened.getByRole('button', { name: 'Add Contribution Change' })).toHaveFocus();
+    await user.click(reopened.getByRole('button', { name: 'Remove contribution change 1' }));
+    await user.click(reopened.getByRole('button', { name: 'Save Account' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect((await accountRepository.listAccounts())[0].yearlyContributionChanges).toEqual({});
+    expect(screen.getByText('Planned Contributions: $2,400.00')).toBeInTheDocument();
+  });
+
+  it('uses the opening month, dated employer pay, and changing yearly contributions for match and percentages', async () => {
     const payroll = account({
       id: 'payroll',
       name: 'Company 401k',
@@ -487,6 +592,7 @@ describe('FundingSchedulePage', () => {
       investmentAccountType: '401k',
       startDate: '2026-06-01',
       yearlyContribution: 12000,
+      yearlyContributionChanges: { 2027: 3600 },
       employerIncomeSourceId: 'income-source-primary',
       employerMatchRatePercent: 50,
       employerMatchCapPercent: 6,
@@ -510,10 +616,10 @@ describe('FundingSchedulePage', () => {
     expect(monthCells('May-26')[0]).toMatch(/\$\s+-/);
     expect(monthCells('Nov-26').slice(0, 2)).toEqual(['$1,000.00', '$   -']);
     expect(monthCells('Dec-26').slice(0, 2)).toEqual(['$1,000.00', '$200.00']);
-    expect(monthCells('Jan-27').slice(0, 2)).toEqual(['$1,000.00', '$300.00']);
+    expect(monthCells('Jan-27').slice(0, 2)).toEqual(['$300.00', '$150.00']);
     expect(screen.getByText('Current Contributions: $6,000.00')).toBeInTheDocument();
-    expect(screen.getByText('Planned Contributions: $12,400.00')).toBeInTheDocument();
-    expect(screen.getByLabelText('Funding schedule summary')).toHaveTextContent('13.3% gross');
+    expect(screen.getByText('Planned Contributions: $9,000.00')).toBeInTheDocument();
+    expect(screen.getByLabelText('Funding schedule summary')).toHaveTextContent('9.6% gross');
   });
 
   it('carries pension growth and dated special contributions into the selected year', async () => {

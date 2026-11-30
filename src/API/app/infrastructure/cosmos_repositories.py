@@ -200,6 +200,7 @@ def _account_from_entity(entity: dict) -> Account:
             if entity.get("yearlyContribution") is not None
             else None
         ),
+        yearly_contribution_changes=json.loads(entity.get("yearlyContributionChangesJson", "{}")),
         employer_income_source_id=entity.get("employerIncomeSourceId"),
         employer_match_rate_percent=(
             float(entity["employerMatchRatePercent"])
@@ -247,6 +248,7 @@ def _account_to_entity(user_id: str, account: Account) -> dict:
         "investmentBrokerage": account.investment_brokerage,
         "manageHoldings": account.manage_holdings,
         "yearlyContribution": account.yearly_contribution,
+        "yearlyContributionChangesJson": json.dumps(account.yearly_contribution_changes),
         "employerIncomeSourceId": account.employer_income_source_id,
         "employerMatchRatePercent": account.employer_match_rate_percent,
         "employerMatchCapPercent": account.employer_match_cap_percent,

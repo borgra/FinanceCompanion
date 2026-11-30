@@ -18,6 +18,7 @@ from app.domain.models import (
     SecurityPayoutDetails,
     User,
 )
+from app.domain.models.account import supports_yearly_contribution_changes
 from app.presentation.http.schemas import (
     AccountColumnPayload,
     CorporateActionPayload,
@@ -139,6 +140,14 @@ def to_monthly_record(item: MonthlyRecordPayload) -> MonthlyRecord:
 
 
 def to_account(account_id: str, payload: AccountUpsertRequest, created_at: str, updated_at: str, existing: Account | None = None) -> Account:
+    contribution_changes = payload.yearly_contribution_changes
+    if (
+        existing is not None
+        and "yearly_contribution_changes" not in payload.model_fields_set
+        and supports_yearly_contribution_changes(payload.type, payload.investment_account_type)
+    ):
+        contribution_changes = existing.yearly_contribution_changes
+
     return Account(
         id=account_id,
         name=payload.name,
@@ -165,6 +174,7 @@ def to_account(account_id: str, payload: AccountUpsertRequest, created_at: str, 
             False if payload.investment_account_type == "Pension" else payload.manage_holdings
         ),
         yearly_contribution=payload.yearly_contribution,
+        yearly_contribution_changes=contribution_changes,
         employer_income_source_id=payload.employer_income_source_id,
         employer_match_rate_percent=payload.employer_match_rate_percent,
         employer_match_cap_percent=payload.employer_match_cap_percent,
@@ -190,6 +200,7 @@ def to_account_payload(item: Account) -> AccountPayload:
         investment_brokerage=item.investment_brokerage,
         manage_holdings=item.manage_holdings,
         yearly_contribution=item.yearly_contribution,
+        yearly_contribution_changes=item.yearly_contribution_changes,
         employer_income_source_id=item.employer_income_source_id,
         employer_match_rate_percent=item.employer_match_rate_percent,
         employer_match_cap_percent=item.employer_match_cap_percent,

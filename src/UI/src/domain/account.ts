@@ -33,6 +33,7 @@ export type Account = {
   investmentBrokerage?: InvestmentBrokerage;
   manageHoldings?: boolean;
   yearlyContribution?: number;
+  yearlyContributionChanges?: Record<string, number>;
   employerIncomeSourceId?: string;
   employerMatchRatePercent?: number;
   employerMatchCapPercent?: number;
@@ -59,6 +60,7 @@ export type AccountDraft = {
   investmentBrokerage: InvestmentBrokerage;
   manageHoldings: boolean;
   yearlyContribution: string;
+  yearlyContributionChanges?: Record<string, number>;
   employerIncomeSourceId: string;
   employerMatchRatePercent: string;
   employerMatchCapPercent: string;
@@ -136,6 +138,7 @@ export const toAccountDraft = (account: Account): AccountDraft => ({
       : false,
   yearlyContribution:
     account.yearlyContribution !== undefined ? String(account.yearlyContribution) : '',
+  yearlyContributionChanges: account.yearlyContributionChanges && { ...account.yearlyContributionChanges },
   employerIncomeSourceId: account.employerIncomeSourceId || '',
   employerMatchRatePercent:
     account.employerMatchRatePercent !== undefined

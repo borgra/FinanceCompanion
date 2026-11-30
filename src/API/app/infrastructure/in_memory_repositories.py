@@ -121,6 +121,7 @@ def _account_from_dict(data: dict) -> Account:
         investment_brokerage=data.get("investmentBrokerage"),
         manage_holdings=bool(data.get("manageHoldings", False)),
         yearly_contribution=data.get("yearlyContribution"),
+        yearly_contribution_changes=data.get("yearlyContributionChanges", {}),
         employer_income_source_id=data.get("employerIncomeSourceId"),
         employer_match_rate_percent=data.get("employerMatchRatePercent"),
         employer_match_cap_percent=data.get("employerMatchCapPercent"),

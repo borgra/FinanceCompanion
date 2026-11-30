@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FinanceMoneyCellInput,
   FinanceMoneyCellValue,
   FinanceTable,
   FinanceTableHeaderCell,
 } from '../components/FinanceTable';
+import { getAnnualEmployeeContribution, parseAnnualContributionAmount } from '../domain/accountContribution';
 import type { AccountRepository } from '../domain/accountRepository';
 import type { IncomeSource } from '../domain/incomeSource';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
@@ -72,6 +73,23 @@ const investmentGroups: Array<{
   },
 ];
 
+type ContributionChangeDraft = {
+  id: number;
+  year: string;
+  amount: string;
+};
+
+type ContributionError = {
+  field: 'year' | 'amount';
+  rowId?: number;
+  message: string;
+};
+
+type ContributionPlan = {
+  defaultAmount: number;
+  changes: Record<string, number>;
+};
+
 type InvestmentAccountDraft = {
   name: string;
   investmentAccountType: InvestmentAccountType;
@@ -81,6 +99,7 @@ type InvestmentAccountDraft = {
   startDate: string;
   yieldRate: string;
   yearlyContribution: string;
+  yearlyContributionChanges: ContributionChangeDraft[];
   employerIncomeSourceId: string;
   employerMatchRatePercent: string;
   employerMatchCapPercent: string;
@@ -146,6 +165,35 @@ const getScheduledInvestment = (account: Account, month: string): number => isOp
   ? account.monthlyRecords.find((record) => recordMonthCode(record.month) === month)?.invest ?? 0
   : 0;
 
+const contributionAmountError = 'Enter an amount from $0 to $999,999,999.99 with up to two decimal places.';
+const defaultContributionInputId = 'investment-default-yearly-contribution';
+const contributionErrorId = 'investment-contribution-error';
+const contributionChangeInputId = (id: number, field: ContributionError['field']) =>
+  `investment-contribution-change-${id}-${field}`;
+
+const readContributionPlan = (draft: InvestmentAccountDraft, savedDefault?: number): ContributionPlan | ContributionError => {
+  const defaultText = draft.yearlyContribution.trim();
+  const preservesSavedDefault = savedDefault !== undefined && Number.isFinite(savedDefault) &&
+    savedDefault >= 0 && defaultText === String(savedDefault);
+  const defaultAmount = preservesSavedDefault ? savedDefault : defaultText ? parseAnnualContributionAmount(defaultText) : 0;
+  if (defaultAmount === undefined) return { field: 'amount', message: contributionAmountError };
+
+  const changes: Record<string, number> = {};
+  for (const change of draft.yearlyContributionChanges) {
+    const year = change.year.trim();
+    if (!/^[1-9]\d{3}$/.test(year)) {
+      return { rowId: change.id, field: 'year', message: 'Enter a four-digit effective year.' };
+    }
+    if (changes[year] !== undefined) {
+      return { rowId: change.id, field: 'year', message: `A contribution change already exists for ${year}.` };
+    }
+    const amount = parseAnnualContributionAmount(change.amount);
+    if (amount === undefined) return { rowId: change.id, field: 'amount', message: contributionAmountError };
+    changes[year] = amount;
+  }
+  return { defaultAmount, changes };
+};
+
 const emptyInvestmentDraft = (
   investmentAccountType: InvestmentAccountType = 'Taxable',
   startDate = `${calendarStart(yearOf(localMonthCode()))}-01`,
@@ -158,6 +206,7 @@ const emptyInvestmentDraft = (
   startDate,
   yieldRate: '',
   yearlyContribution: '',
+  yearlyContributionChanges: [],
   employerIncomeSourceId: '',
   employerMatchRatePercent: '100',
   employerMatchCapPercent: '3',
@@ -177,6 +226,8 @@ const accountToInvestmentDraft = (account: Account): InvestmentAccountDraft => (
   yieldRate: String(account.yieldRate || 0),
   yearlyContribution:
     account.yearlyContribution !== undefined ? String(account.yearlyContribution) : '',
+  yearlyContributionChanges: Object.entries(account.yearlyContributionChanges ?? {})
+    .map(([year, amount], id) => ({ id, year, amount: String(amount) })),
   employerIncomeSourceId: account.employerIncomeSourceId || '',
   employerMatchRatePercent:
     account.employerMatchRatePercent !== undefined
@@ -198,7 +249,11 @@ const accountToInvestmentDraft = (account: Account): InvestmentAccountDraft => (
   employerName: account.employerName || '',
 });
 
-const draftToAccountDraft = (draft: InvestmentAccountDraft, startDate: string): AccountDraft => ({
+const draftToAccountDraft = (
+  draft: InvestmentAccountDraft,
+  startDate: string,
+  contributionPlan?: ContributionPlan,
+): AccountDraft => ({
   name: draft.name.trim(),
   type: 'Investment',
   startingBalance: String(Number(draft.startingBalance) || 0),
@@ -209,7 +264,8 @@ const draftToAccountDraft = (draft: InvestmentAccountDraft, startDate: string): 
   investmentAccountType: draft.investmentAccountType,
   investmentBrokerage: draft.investmentAccountType === 'Pension' ? 'Fidelity' : draft.investmentBrokerage,
   manageHoldings: draft.investmentAccountType === 'Pension' ? false : draft.manageHoldings,
-  yearlyContribution: String(Number(draft.yearlyContribution) || 0),
+  yearlyContribution: String(contributionPlan?.defaultAmount ?? (Number(draft.yearlyContribution) || 0)),
+  yearlyContributionChanges: contributionPlan?.changes ?? {},
   employerIncomeSourceId: draft.employerIncomeSourceId,
   employerMatchRatePercent: String(Number(draft.employerMatchRatePercent) || 0),
   employerMatchCapPercent: String(Number(draft.employerMatchCapPercent) || 0),
@@ -245,7 +301,15 @@ const getEmployerMatchDefaultStartDate = (source: IncomeSource | undefined) => {
 };
 
 const getEmployeeContribution = (account: Account, month: string) =>
-  isOpenInMonth(account, month) ? (account.yearlyContribution || 0) / 12 : 0;
+  isOpenInMonth(account, month) ? getAnnualEmployeeContribution(account, yearOf(month)) / 12 : 0;
+
+const formatYearlyContributionRates = (account: Account, years: number[]) => {
+  const rates = years.map((year) => ({ year, amount: getAnnualEmployeeContribution(account, year) }));
+  if (rates.every(({ amount }) => amount === rates[0]?.amount)) {
+    return `${currencyFormatter.format(rates[0]?.amount ?? 0)} yearly`;
+  }
+  return rates.map(({ year, amount }) => `${currencyFormatter.format(amount)} for ${year}`).join(', ');
+};
 
 const calculateEmployerMatch = (
   account: Account,
@@ -262,7 +326,7 @@ const calculateEmployerMatch = (
 
   const employer = incomeSources.find((source) => source.id === account.employerIncomeSourceId);
   const basePay = getIncomePeriod(employer, month)?.yearlyGrossAmount ?? 0;
-  const employeeAnnualContribution = account.yearlyContribution || 0;
+  const employeeAnnualContribution = getAnnualEmployeeContribution(account, yearOf(month));
   const matchableContribution = Math.min(
     employeeAnnualContribution,
     basePay * ((account.employerMatchCapPercent || 0) / 100),
@@ -320,6 +384,10 @@ export function FundingSchedulePage({
   const [saveError, setSaveError] = useState<string>();
   const [accountError, setAccountError] = useState<string>();
   const [pensionValidationError, setPensionValidationError] = useState<string>();
+  const [contributionError, setContributionError] = useState<ContributionError>();
+  const nextContributionYearFocusId = useRef<number>();
+  const addContributionChangeButton = useRef<HTMLButtonElement>(null);
+  const needsPayrollSettings = payrollDeductibleTypes.includes(accountDraft.investmentAccountType);
 
   const syncInvestmentAccountOrder = useCallback((loadedAccounts: Account[]) => {
     const investmentIds = loadedAccounts
@@ -410,6 +478,7 @@ export function FundingSchedulePage({
   const showsBudgetColumn = activeGroup.id === 'taxable';
   const showsRemainingColumn = activeGroup.id === 'taxable';
   const visibleCurrentMonths = scheduleMonths.filter(({ dateCode }) => dateCode <= currentMonthCode);
+  const visibleYears = [...new Set(scheduleMonths.map(({ dateCode }) => yearOf(dateCode)))];
 
   const monthlyIncomeByDate = useMemo(() => new Map(
     scheduleMonths.map(({ dateCode }) => [dateCode, getMonthlyIncome(incomeSources, dateCode)]),
@@ -519,6 +588,7 @@ export function FundingSchedulePage({
     setAccountDraft(emptyInvestmentDraft(defaultType, `${calendarStart(yearOf(currentMonthCode))}-01`));
     setAccountError(undefined);
     setPensionValidationError(undefined);
+    setContributionError(undefined);
     setIsAccountModalOpen(true);
   };
 
@@ -527,6 +597,7 @@ export function FundingSchedulePage({
     setAccountDraft(accountToInvestmentDraft(account));
     setAccountError(undefined);
     setPensionValidationError(undefined);
+    setContributionError(undefined);
     setIsAccountModalOpen(true);
   };
 
@@ -535,7 +606,36 @@ export function FundingSchedulePage({
     setAccountDraft(emptyInvestmentDraft());
     setAccountError(undefined);
     setPensionValidationError(undefined);
+    setContributionError(undefined);
     setIsAccountModalOpen(false);
+  };
+
+  const addContributionChange = () => {
+    const id = accountDraft.yearlyContributionChanges.reduce((largest, change) => Math.max(largest, change.id), -1) + 1;
+    nextContributionYearFocusId.current = id;
+    setAccountDraft({
+      ...accountDraft,
+      yearlyContributionChanges: [...accountDraft.yearlyContributionChanges, { id, year: '', amount: '' }],
+    });
+  };
+
+  const updateContributionChange = (id: number, field: ContributionError['field'], value: string) => {
+    setContributionError(undefined);
+    setAccountDraft((draft) => ({
+      ...draft,
+      yearlyContributionChanges: draft.yearlyContributionChanges.map((change) =>
+        change.id === id ? { ...change, [field]: value } : change,
+      ),
+    }));
+  };
+
+  const removeContributionChange = (id: number) => {
+    setContributionError(undefined);
+    setAccountDraft((draft) => ({
+      ...draft,
+      yearlyContributionChanges: draft.yearlyContributionChanges.filter((change) => change.id !== id),
+    }));
+    addContributionChangeButton.current?.focus();
   };
 
   const saveInvestmentAccount = async () => {
@@ -545,14 +645,10 @@ export function FundingSchedulePage({
     const matchRate = Number(accountDraft.employerMatchRatePercent);
     const matchCap = Number(accountDraft.employerMatchCapPercent);
     const employerMatchAmount = Number(accountDraft.employerMatchAmount);
-    const yearlyContribution = Number(accountDraft.yearlyContribution);
     const annualGrowth = Number(accountDraft.yieldRate);
     const hasStartingBalance = accountDraft.startingBalance.trim() !== '';
     const hasAnnualGrowth = accountDraft.yieldRate.trim() !== '';
     const isPension = accountDraft.investmentAccountType === 'Pension';
-    const needsPayrollSettings = payrollDeductibleTypes.includes(
-      accountDraft.investmentAccountType,
-    );
 
     if (
       !name ||
@@ -567,9 +663,7 @@ export function FundingSchedulePage({
           Number.isNaN(annualGrowth) ||
           annualGrowth < 0)) ||
       (needsPayrollSettings &&
-        (Number.isNaN(yearlyContribution) ||
-          yearlyContribution < 0 ||
-          (accountDraft.employerIncomeSourceId &&
+        ((accountDraft.employerIncomeSourceId &&
             (Number.isNaN(matchRate) ||
               matchRate < 0 ||
               Number.isNaN(matchCap) ||
@@ -585,14 +679,25 @@ export function FundingSchedulePage({
       return;
     }
 
+    const existingAccount = editingAccountId ? investmentAccounts.find((account) => account.id === editingAccountId) : undefined;
+    const contributionPlan = needsPayrollSettings ? readContributionPlan(accountDraft, existingAccount?.yearlyContribution) : undefined;
+    if (contributionPlan && 'message' in contributionPlan) {
+      setContributionError(contributionPlan);
+      const inputId = contributionPlan.rowId === undefined
+        ? defaultContributionInputId
+        : contributionChangeInputId(contributionPlan.rowId, contributionPlan.field);
+      document.getElementById(inputId)?.focus();
+      return;
+    }
+
     setPensionValidationError(undefined);
+    setContributionError(undefined);
     setIsSaving(true);
     setAccountError(undefined);
     try {
       const startDate = accountDraft.startDate || `${calendarStart(yearOf(currentMonthCode))}-01`;
-      const payload = draftToAccountDraft(accountDraft, startDate);
+      const payload = draftToAccountDraft(accountDraft, startDate, contributionPlan);
       if (editingAccountId) {
-        const existingAccount = investmentAccounts.find((account) => account.id === editingAccountId);
         if (!existingAccount) throw new Error('The investment account is unavailable.');
         const saved = await accountRepository.updateAccount(editingAccountId, {
           ...payload,
@@ -707,7 +812,7 @@ export function FundingSchedulePage({
           <span>{saveError}</span>
         </div>
       ) : null}
-      {accountError ? (
+      {accountError && !isAccountModalOpen ? (
         <div className="alert error-alert" role="alert">
           <span>{accountError}</span>
         </div>
@@ -786,7 +891,7 @@ export function FundingSchedulePage({
                           ? account.employerName || 'Employer not set'
                           : brokerage.label}
                         {isPayrollDeductible(account)
-                          ? ` - ${formatMoney(account.yearlyContribution || 0)} yearly, ${
+                          ? ` - ${formatYearlyContributionRates(account, visibleYears)}, ${
                               account.employerIncomeSourceId
                                 ? `${account.employerMatchRatePercent || 0}% up to ${
                                     account.employerMatchCapPercent || 0
@@ -1068,6 +1173,7 @@ export function FundingSchedulePage({
           <div className="modal-container" role="dialog" aria-modal="true" aria-labelledby="investment-account-modal-title" style={{ maxHeight: '90vh', overflowY: 'auto' }} onClick={(event) => event.stopPropagation()}>
             <h2 id="investment-account-modal-title">{editingAccountId ? 'Edit Account' : 'Add Account'}</h2>
             {pensionValidationError ? <p role="alert" className="alert error-alert">{pensionValidationError}</p> : null}
+            {accountError ? <p role="alert" className="alert error-alert">{accountError}</p> : null}
             <div className="modal-form">
               <label className="field">
                 <span>Account Name</span>
@@ -1091,6 +1197,7 @@ export function FundingSchedulePage({
                   value={accountDraft.investmentAccountType}
                   onChange={(event) => {
                     const nextType = event.target.value as InvestmentAccountType;
+                    setContributionError(undefined);
                     setAccountDraft({
                       ...accountDraft,
                       investmentAccountType: nextType,
@@ -1220,26 +1327,89 @@ export function FundingSchedulePage({
                   />
                 </label>
               ) : null}
-              {payrollDeductibleTypes.includes(accountDraft.investmentAccountType) ? (
+              {!needsPayrollSettings && accountDraft.yearlyContributionChanges.length > 0 ? (
+                <p className="investment-contribution-help" role="status">
+                  Saving this account type removes its contribution changes.
+                </p>
+              ) : null}
+              {needsPayrollSettings ? (
                 <>
-                  <label className="field">
-                    <span>Yearly Contribution</span>
+                  <div className="field">
+                    <label htmlFor={defaultContributionInputId}><span>Default Yearly Contribution</span></label>
                     <div className="input-wrapper">
                       <span className="input-prefix" aria-hidden="true">$</span>
                       <input
+                        id={defaultContributionInputId}
                         value={accountDraft.yearlyContribution}
-                        onChange={(event) =>
-                          setAccountDraft({
-                            ...accountDraft,
-                            yearlyContribution: event.target.value,
-                          })
-                        }
+                        onChange={(event) => {
+                          setContributionError(undefined);
+                          setAccountDraft({ ...accountDraft, yearlyContribution: event.target.value });
+                        }}
                         placeholder="0.00"
                         inputMode="decimal"
                         data-has-prefix="true"
+                        disabled={isSaving}
+                        aria-invalid={Boolean(contributionError && contributionError.rowId === undefined)}
+                        aria-describedby={contributionError && contributionError.rowId === undefined
+                          ? `investment-contribution-help ${contributionErrorId}`
+                          : 'investment-contribution-help'}
                       />
                     </div>
-                  </label>
+                  </div>
+
+                  <fieldset className="investment-contribution-schedule" aria-describedby="investment-contribution-help" disabled={isSaving}>
+                    <legend>Contribution Changes</legend>
+                    <p className="investment-contribution-help" id="investment-contribution-help">
+                      The default amount applies before the first change. Each new amount applies from January of its effective year until the next change.
+                    </p>
+                    {contributionError ? <p id={contributionErrorId} className="investment-contribution-help form-error" role="alert">{contributionError.message}</p> : null}
+                    {accountDraft.yearlyContributionChanges.map((change, index) => {
+                      const yearInvalid = contributionError?.rowId === change.id && contributionError.field === 'year';
+                      const amountInvalid = contributionError?.rowId === change.id && contributionError.field === 'amount';
+                      return (
+                        <div className="investment-contribution-change" role="group" aria-label={`Contribution change ${index + 1}`} key={change.id}>
+                          <label className="field">
+                            <span>Effective Year</span>
+                            <input
+                              id={contributionChangeInputId(change.id, 'year')}
+                              ref={(input) => {
+                                if (input && nextContributionYearFocusId.current === change.id) {
+                                  nextContributionYearFocusId.current = undefined;
+                                  input.focus();
+                                }
+                              }}
+                              inputMode="numeric"
+                              value={change.year}
+                              onChange={(event) => updateContributionChange(change.id, 'year', event.target.value)}
+                              aria-invalid={yearInvalid}
+                              aria-describedby={yearInvalid ? contributionErrorId : undefined}
+                            />
+                          </label>
+                          <div className="field">
+                            <label htmlFor={contributionChangeInputId(change.id, 'amount')}><span>Annual Amount</span></label>
+                            <div className="input-wrapper">
+                              <span className="input-prefix" aria-hidden="true">$</span>
+                              <input
+                                id={contributionChangeInputId(change.id, 'amount')}
+                                inputMode="decimal"
+                                value={change.amount}
+                                onChange={(event) => updateContributionChange(change.id, 'amount', event.target.value)}
+                                aria-invalid={amountInvalid}
+                                aria-describedby={amountInvalid ? contributionErrorId : undefined}
+                                data-has-prefix="true"
+                              />
+                            </div>
+                          </div>
+                          <button className="secondary-action" type="button" aria-label={`Remove contribution change ${index + 1}`} onClick={() => removeContributionChange(change.id)}>
+                            Remove
+                          </button>
+                        </div>
+                      );
+                    })}
+                    <button className="secondary-action" type="button" ref={addContributionChangeButton} onClick={addContributionChange}>
+                      Add Contribution Change
+                    </button>
+                  </fieldset>
 
                   <label className="field">
                     <span>Employer</span>

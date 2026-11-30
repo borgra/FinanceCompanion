@@ -1,4 +1,5 @@
 import { type Account, type AccountDraft, defaultMonthlyRecords } from './account';
+import { supportsAnnualContributionChanges, validateAnnualContributionChanges } from './accountContribution';
 import { parseMinimumAmount } from './accountMinimum';
 
 export type AccountRepository = {
@@ -19,6 +20,9 @@ const nowIso = () => new Date().toISOString();
 const cloneAccounts = (accounts: Account[]) =>
   accounts.map((account) => ({
     ...account,
+    ...(account.yearlyContributionChanges !== undefined
+      ? { yearlyContributionChanges: { ...account.yearlyContributionChanges } }
+      : {}),
     assignedIncomeSourceIds: [...(account.assignedIncomeSourceIds || [])],
     columns: account.columns.map((c) => ({ ...c })),
     monthlyRecords: account.monthlyRecords.map((r) => ({
@@ -48,6 +52,11 @@ const draftToAccountFields = (draft: AccountDraft) => ({
       : false,
   yearlyContribution:
     draft.type === 'Investment' ? Number(draft.yearlyContribution) || 0 : undefined,
+  ...(draft.yearlyContributionChanges !== undefined
+    ? { yearlyContributionChanges: validateAnnualContributionChanges(draft) }
+    : !supportsAnnualContributionChanges(draft)
+      ? { yearlyContributionChanges: {} }
+      : {}),
   employerIncomeSourceId:
     draft.type === 'Investment' ? draft.employerIncomeSourceId || undefined : undefined,
   employerMatchRatePercent:
@@ -240,7 +249,7 @@ export function createMockAccountRepository({
           updatedAt: timestamp,
         };
         accounts = [...accounts, next];
-        return { ...next };
+        return cloneAccounts([next])[0];
       }),
 
     updateAccount: (id, draft) =>
@@ -255,7 +264,7 @@ export function createMockAccountRepository({
           updatedAt: nowIso(),
         };
         accounts = accounts.map((a) => (a.id === id ? updated : a));
-        return { ...updated };
+        return cloneAccounts([updated])[0];
       }),
 
     updateAccountsBatch: (changes) =>

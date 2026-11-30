@@ -8,7 +8,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.domain.models.account import normalize_minimum_amount
+from app.domain.models.account import (
+    normalize_minimum_amount,
+    normalize_yearly_contribution_changes,
+    supports_yearly_contribution_changes,
+)
 
 
 class CamelModel(BaseModel):
@@ -147,6 +151,7 @@ class AccountPayload(CamelModel):
     investment_brokerage: str | None = Field(default=None, serialization_alias="investmentBrokerage")
     manage_holdings: bool = Field(default=False, serialization_alias="manageHoldings")
     yearly_contribution: float | None = Field(default=None, serialization_alias="yearlyContribution")
+    yearly_contribution_changes: dict[str, float] = Field(default_factory=dict, serialization_alias="yearlyContributionChanges")
     employer_income_source_id: str | None = Field(default=None, serialization_alias="employerIncomeSourceId")
     employer_match_rate_percent: float | None = Field(default=None, serialization_alias="employerMatchRatePercent")
     employer_match_cap_percent: float | None = Field(default=None, serialization_alias="employerMatchCapPercent")
@@ -173,6 +178,7 @@ class AccountUpsertRequest(CamelModel):
     investment_brokerage: str | None = Field(default=None, serialization_alias="investmentBrokerage")
     manage_holdings: bool = Field(default=False, serialization_alias="manageHoldings")
     yearly_contribution: float | None = Field(default=None, serialization_alias="yearlyContribution")
+    yearly_contribution_changes: dict[str, float] = Field(default_factory=dict, serialization_alias="yearlyContributionChanges")
     employer_income_source_id: str | None = Field(default=None, serialization_alias="employerIncomeSourceId")
     employer_match_rate_percent: float | None = Field(default=None, serialization_alias="employerMatchRatePercent")
     employer_match_cap_percent: float | None = Field(default=None, serialization_alias="employerMatchCapPercent")
@@ -187,6 +193,17 @@ class AccountUpsertRequest(CamelModel):
     @classmethod
     def validate_minimum_amount(cls, value: object) -> Decimal | None:
         return normalize_minimum_amount(value)
+
+    @field_validator("yearly_contribution_changes", mode="before")
+    @classmethod
+    def validate_contribution_changes(cls, value: object) -> dict[str, float]:
+        return normalize_yearly_contribution_changes(value)
+
+    @model_validator(mode="after")
+    def validate_contribution_change_account_type(self) -> AccountUpsertRequest:
+        if self.yearly_contribution_changes and not supports_yearly_contribution_changes(self.type, self.investment_account_type):
+            raise ValueError("Annual contribution changes are available for HSA and 401(k) accounts.")
+        return self
 
 
 class AccountBatchItemRequest(AccountUpsertRequest):

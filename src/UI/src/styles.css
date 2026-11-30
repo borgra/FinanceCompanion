@@ -4041,6 +4041,50 @@ button.security-result:hover {
   gap: 14px;
 }
 
+.investment-contribution-schedule {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-m);
+}
+
+.investment-contribution-schedule legend {
+  padding: 0 5px;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.modal-container .investment-contribution-help {
+  margin: 0;
+}
+
+.modal-container .investment-contribution-help.form-error {
+  color: var(--md-sys-color-error);
+}
+
+.investment-contribution-schedule > button {
+  justify-self: start;
+}
+
+.investment-contribution-change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.investment-contribution-change .field {
+  flex: 1 1 7rem;
+  min-width: 0;
+}
+
+.investment-contribution-change .field:nth-child(2) {
+  flex-basis: 9rem;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;

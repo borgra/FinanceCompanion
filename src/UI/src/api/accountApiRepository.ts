@@ -1,5 +1,6 @@
 import type { Account, AccountDraft } from '../domain/account';
 import type { AccountRepository } from '../domain/accountRepository';
+import { validateAnnualContributionChanges } from '../domain/accountContribution';
 import { parseMinimumAmount } from '../domain/accountMinimum';
 import { HttpClient } from './httpClient';
 
@@ -24,6 +25,9 @@ const draftToPayload = (draft: AccountDraft) => ({
       : false,
   yearlyContribution:
     draft.type === 'Investment' ? Number(draft.yearlyContribution) || 0 : null,
+  ...(draft.yearlyContributionChanges !== undefined
+    ? { yearlyContributionChanges: validateAnnualContributionChanges(draft) }
+    : {}),
   employerIncomeSourceId:
     draft.type === 'Investment' && draft.employerIncomeSourceId
       ? draft.employerIncomeSourceId
