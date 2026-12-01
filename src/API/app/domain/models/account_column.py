@@ -9,3 +9,4 @@ class AccountColumn:
     name: str
     icon: str | None = None
     is_deleted: bool | None = None
+    hidden_from_month: str | None = None

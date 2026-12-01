@@ -8,6 +8,7 @@ export type AccountColumn = {
   name: string;
   icon?: string; // e.g. "credit_card"
   isDeleted?: boolean; // soft-delete
+  hiddenFromMonth?: string | null; // Inclusive YYYY-MM cutoff for presentation and projections.
 };
 
 export type MonthlyRecord = {

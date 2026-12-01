@@ -163,6 +163,7 @@ def _account_from_entity(entity: dict) -> Account:
             name=c["name"],
             icon=c.get("icon"),
             is_deleted=c.get("is_deleted"),
+            hidden_from_month=c.get("hidden_from_month"),
         )
         for c in cols_data
     ]

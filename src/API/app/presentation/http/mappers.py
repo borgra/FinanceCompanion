@@ -119,12 +119,17 @@ def to_budget_category_payload(item: BudgetCategory) -> BudgetCategoryPayload:
     )
 
 
-def to_account_column(item: AccountColumnPayload) -> AccountColumn:
+def to_account_column(item: AccountColumnPayload, existing: AccountColumn | None = None) -> AccountColumn:
     return AccountColumn(
         id=item.id,
         name=item.name,
         icon=item.icon,
         is_deleted=item.is_deleted,
+        hidden_from_month=(
+            existing.hidden_from_month
+            if existing is not None and "hidden_from_month" not in item.model_fields_set
+            else item.hidden_from_month
+        ),
     )
 
 
@@ -140,6 +145,7 @@ def to_monthly_record(item: MonthlyRecordPayload) -> MonthlyRecord:
 
 
 def to_account(account_id: str, payload: AccountUpsertRequest, created_at: str, updated_at: str, existing: Account | None = None) -> Account:
+    existing_columns = {column.id: column for column in existing.columns} if existing is not None else {}
     contribution_changes = payload.yearly_contribution_changes
     if (
         existing is not None
@@ -161,7 +167,7 @@ def to_account(account_id: str, payload: AccountUpsertRequest, created_at: str, 
         start_date=payload.start_date,
         yield_rate=payload.yield_rate,
         assigned_income_source_ids=payload.assigned_income_source_ids,
-        columns=[to_account_column(item) for item in payload.columns],
+        columns=[to_account_column(item, existing_columns.get(item.id)) for item in payload.columns],
         monthly_records=[to_monthly_record(item) for item in payload.monthly_records],
         created_at=created_at,
         updated_at=updated_at,
@@ -214,6 +220,7 @@ def to_account_payload(item: Account) -> AccountPayload:
                 name=column.name,
                 icon=column.icon,
                 is_deleted=column.is_deleted,
+                hidden_from_month=column.hidden_from_month,
             )
             for column in item.columns
         ],

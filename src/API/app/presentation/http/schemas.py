@@ -125,6 +125,18 @@ class AccountColumnPayload(CamelModel):
     name: str
     icon: str | None = None
     is_deleted: bool | None = Field(default=None, serialization_alias="isDeleted")
+    hidden_from_month: str | None = Field(
+        default=None,
+        pattern=r"^[0-9]{4}-(?:0[1-9]|1[0-2])$",
+        serialization_alias="hiddenFromMonth",
+    )
+
+    @field_validator("hidden_from_month")
+    @classmethod
+    def validate_hidden_from_month(cls, value: str | None) -> str | None:
+        if value is not None and value.startswith("0000"):
+            raise ValueError("The hide month must have a year from 0001 through 9999.")
+        return value
 
 
 class MonthlyRecordPayload(CamelModel):

@@ -7,6 +7,7 @@ import {
 } from '../components/FinanceTable';
 import type { Account } from '../domain/account';
 import { projectionMonthsList } from '../domain/account';
+import { isLedgerColumnActive } from '../domain/bankProjectionPeriod';
 import { getPensionProjectionRows } from '../domain/pensionProjection';
 import { calendarStart, projectionMonthsFrom } from '../domain/projectionPeriod';
 import type { AccountRepository } from '../domain/accountRepository';
@@ -117,6 +118,7 @@ const computeBankingValues = (
   let currentStart = Number(account.startingBalance) || 0;
   const startCode = account.startDate?.slice(0, 7) ?? '2026-01';
   const usesLegacySchedule = account.monthlyRecords.every((record) => projectionMonthsList.includes(record.month));
+  const columnsById = new Map(account.columns.map((column) => [column.id, column]));
   return months.map((month) => {
     if (month.dateCode < startCode) return { month: month.name, value: 0 };
     // The original 2026-only schedule projected the same monthly entries in later years.
@@ -127,7 +129,10 @@ const computeBankingValues = (
     const credit = account.type === 'Savings'
       ? Number(record.credit) || 0
       : getMonthlyNetIncomeForMonth(incomeSources, month.dateCode, account.assignedIncomeSourceIds ?? []) + (account.type === 'Checking' ? Number(record.additionalIncome) || 0 : 0);
-    const expenses = Object.values(record.outflows ?? {}).reduce((total, amount) => total + (Number(amount) || 0), 0);
+    const expenses = Object.entries(record.outflows ?? {}).reduce((total, [id, amount]) => {
+      const column = columnsById.get(id);
+      return !column || isLedgerColumnActive(column, month.dateCode) ? total + (Number(amount) || 0) : total;
+    }, 0);
     currentStart = account.type === 'Savings'
       ? currentStart + credit - expenses - (Number(record.invest) || 0) + (Number(record.savings) || 0)
       : currentStart + credit - expenses - (Number(record.invest) || 0) - (Number(record.savings) || 0);

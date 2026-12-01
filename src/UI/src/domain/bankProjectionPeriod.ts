@@ -1,5 +1,13 @@
-import type { MonthlyRecord } from './account';
+import type { AccountColumn, MonthlyRecord } from './account';
 import { type ProjectionMonth, recordMonthCode } from './projectionPeriod';
+
+export function isLedgerColumnActive(column: AccountColumn, month: string): boolean {
+  return !column.hiddenFromMonth || month < column.hiddenFromMonth;
+}
+
+export function isValidLedgerHideMonth(month: string): boolean {
+  return /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month);
+}
 
 export const emptyProjectionRecord = (month: ProjectionMonth): MonthlyRecord => ({
   month: month.name,

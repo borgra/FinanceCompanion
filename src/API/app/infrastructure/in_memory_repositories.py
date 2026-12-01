@@ -88,6 +88,7 @@ def _account_column_from_dict(data: dict) -> AccountColumn:
         name=data["name"],
         icon=data.get("icon"),
         is_deleted=data.get("isDeleted"),
+        hidden_from_month=data.get("hiddenFromMonth"),
     )
 
 

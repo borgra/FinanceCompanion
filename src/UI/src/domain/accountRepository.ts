@@ -31,7 +31,7 @@ const cloneAccounts = (accounts: Account[]) =>
     })),
   }));
 
-const draftToAccountFields = (draft: AccountDraft) => ({
+const draftToAccountFields = (draft: AccountDraft, existing?: Account) => ({
   name: draft.name.trim(),
   type: draft.type,
   startingBalance: Number(draft.startingBalance) || 0,
@@ -73,7 +73,12 @@ const draftToAccountFields = (draft: AccountDraft) => ({
     draft.type === 'Investment' && draft.investmentAccountType === 'Pension'
       ? (draft.employerName || '').trim()
       : undefined,
-  columns: draft.columns.map((c) => ({ ...c })),
+  columns: draft.columns.map((column) => {
+    const savedHideMonth = existing?.columns.find(({ id }) => id === column.id)?.hiddenFromMonth;
+    return column.hiddenFromMonth === undefined && savedHideMonth !== undefined
+      ? { ...column, hiddenFromMonth: savedHideMonth }
+      : { ...column };
+  }),
   monthlyRecords: draft.monthlyRecords.map((r) => ({
     month: r.month,
     credit: Number(r.credit) || 0,
@@ -260,7 +265,7 @@ export function createMockAccountRepository({
         }
         const updated: Account = {
           ...existing,
-          ...draftToAccountFields(draft),
+          ...draftToAccountFields(draft, existing),
           updatedAt: nowIso(),
         };
         accounts = accounts.map((a) => (a.id === id ? updated : a));
@@ -273,7 +278,9 @@ export function createMockAccountRepository({
         if (ids.length > 100 || ids.length !== new Set(ids).size || ids.some((id) => !accounts.some((account) => account.id === id))) {
           throw new Error('Unable to save accounts batch.');
         }
-        const changedFields = new Map(changes.map((change) => [change.id, draftToAccountFields(change.draft)]));
+        const changedFields = new Map(changes.map(({ id, draft }) => [
+          id, draftToAccountFields(draft, accounts.find((account) => account.id === id)),
+        ]));
         const proposed = accounts.map((account) => {
           const fields = changedFields.get(account.id);
           return fields ? { ...account, ...fields, updatedAt: nowIso() } : account;

@@ -4085,6 +4085,37 @@ button.security-result:hover {
   flex-basis: 9rem;
 }
 
+.bank-ledger-column-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.bank-ledger-column-actions > button {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 0.75rem;
+}
+
+.bank-column-visibility-dialog {
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.bank-column-visibility-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.bank-column-visibility-row .field {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;

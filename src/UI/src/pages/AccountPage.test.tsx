@@ -326,6 +326,66 @@ describe('AccountPage', () => {
     expect(updatedAccount?.monthlyRecords.some((record) => 'house' in record.outflows)).toBe(false);
   });
 
+  it('hides an expired expense at the selected month and keeps its values through save, rollover, and restoration', async () => {
+    const record = defaultMonthlyRecords()[0];
+    const repository = renderPage([bankAccount({
+      columns: [{ id: 'loan', name: 'Student Loan' }],
+      monthlyRecords: [
+        { ...record, month: 'Dec-26', outflows: { loan: 300 } },
+        { ...record, month: 'Jan-27', outflows: { loan: 900 } },
+      ],
+    })]);
+    const user = userEvent.setup();
+    const manage = await screen.findByRole('button', { name: 'Manage columns' });
+    await user.click(manage);
+    const dialog = screen.getByRole('dialog', { name: 'Manage ledger columns' });
+    const hideMonth = within(dialog).getByLabelText(/Student Loan\s*Hide from month/i);
+    expect(hideMonth).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toHaveFocus();
+    await user.tab();
+    expect(hideMonth).toHaveFocus();
+    fireEvent.change(hideMonth, { target: { value: '2027-01' } });
+    await user.click(within(dialog).getByRole('button', { name: 'Apply' }));
+    expect(manage).toHaveFocus();
+    expect(screen.getByRole('columnheader', { name: /Student Loan/ })).toBeInTheDocument();
+    expect((await repository.listAccounts())[0].columns[0].hiddenFromMonth).toBeUndefined();
+
+    const periodSwitch = screen.getByRole('switch', { name: 'Rolling year' });
+    await user.click(periodSwitch);
+    expect(screen.getByRole('columnheader', { name: /Student Loan/ })).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: 'Student Loan Jan-27' })).not.toBeInTheDocument();
+    expect(screen.getByText('Hidden for Jan-27')).toBeInTheDocument();
+    const december = screen.getByRole('textbox', { name: 'Student Loan Dec-26' });
+    await user.clear(december);
+    await user.type(december, '325');
+    await user.click(screen.getByRole('button', { name: 'Auto-populate Student Loan from Dec-26 down' }));
+    expect(screen.getByText('Total Expenses').nextElementSibling).toHaveTextContent('-$325.00');
+
+    await user.click(periodSwitch);
+    await user.click(screen.getByRole('button', { name: 'Next year' }));
+    expect(screen.queryByRole('columnheader', { name: /Student Loan/ })).not.toBeInTheDocument();
+    const save = screen.getByRole('button', { name: /save changes/i });
+    await user.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    let [saved] = await repository.listAccounts();
+    expect(saved.columns).toEqual([expect.objectContaining({ id: 'loan', hiddenFromMonth: '2027-01' })]);
+    expect(saved.monthlyRecords.map(({ month, outflows }) => [month, outflows.loan]))
+      .toEqual([['Dec-26', 325], ['Jan-27', 900]]);
+
+    await user.click(manage);
+    const restoredDialog = screen.getByRole('dialog', { name: 'Manage ledger columns' });
+    expect(within(restoredDialog).getByLabelText(/Student Loan\s*Hide from month/i)).toHaveValue('2027-01');
+    await user.click(within(restoredDialog).getByRole('button', { name: 'Clear hide month for Student Loan' }));
+    await user.click(within(restoredDialog).getByRole('button', { name: 'Apply' }));
+    expect(screen.getByRole('textbox', { name: 'Student Loan Jan-27' })).toHaveValue('$900.00');
+    await user.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    [saved] = await repository.listAccounts();
+    expect(saved.columns[0].hiddenFromMonth).toBeNull();
+    expect(saved.monthlyRecords[1].outflows.loan).toBe(900);
+  });
+
   it('moves focus to the same ledger column in the next row when pressing Enter', async () => {
     renderPage();
 

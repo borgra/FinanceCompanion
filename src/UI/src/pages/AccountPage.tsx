@@ -8,6 +8,7 @@ import type { BudgetRepository } from '../domain/budgetRepository';
 import type { AccountRepository } from '../domain/accountRepository';
 import type { IncomeSource } from '../domain/incomeSource';
 import type { BudgetCategoryWithSubCategories } from '../domain/budget';
+import { BankColumnVisibilityDialog } from '../components/BankColumnVisibilityDialog';
 import {
   FinanceMoneyCellInput,
   FinanceTable,
@@ -17,12 +18,13 @@ import { ProjectionPeriodControls } from '../components/ProjectionPeriodControls
 import { useLocalProjectionMonth } from '../hooks/useLocalProjectionMonth';
 import {
   type Account,
+  type AccountColumn,
   type AccountDraft,
   type AccountType,
   emptyAccountDraft,
   toAccountDraft,
 } from '../domain/account';
-import { emptyProjectionRecord, updateProjectionRecords } from '../domain/bankProjectionPeriod';
+import { emptyProjectionRecord, isLedgerColumnActive, updateProjectionRecords } from '../domain/bankProjectionPeriod';
 import {
   type ProjectionMode, type ProjectionMonth, calendarStart, createProjectionPeriod, formatProjectionMonth,
   monthDistance, projectionMonth, projectionMonthsFrom, recordMonthCode, yearOf,
@@ -180,6 +182,7 @@ const computeAccountRecords = (
     let expenses = 0;
 
     account.columns.forEach((col) => {
+      if (!isLedgerColumnActive(col, dateCode)) return;
       const val = Number(record?.outflows[col.id]) || 0;
       outflows[col.id] = val;
       expenses = sumMoney(expenses, val);
@@ -260,6 +263,8 @@ export function AccountPage({
     return () => modalOpener.current?.focus();
   }, [isModalOpen]);
   const [isColumnModalOpen, setIsColumnModalOpen] = useState(false);
+  const [isColumnVisibilityOpen, setIsColumnVisibilityOpen] = useState(false);
+  const manageColumnsButton = useRef<HTMLButtonElement>(null);
   const [columnModalMode, setColumnModalMode] = useState<ColumnModalMode>('custom');
   const [newColumnName, setNewColumnName] = useState('');
   const [selectedBudgetCategoryId, setSelectedBudgetCategoryId] = useState('');
@@ -489,12 +494,6 @@ export function AccountPage({
     setIsSaving(true);
     setSaveError(undefined);
     try {
-      const columnsPayload = activeColumns.map((col) => ({
-        id: col.id,
-        name: col.name,
-        icon: col.icon,
-      }));
-
       const recordsPayload = draftAccount.monthlyRecords.map((r) => {
         const monthCode = recordMonthCode(r.month);
         const derivedCredit =
@@ -508,7 +507,7 @@ export function AccountPage({
         return {
           ...r,
           credit: derivedCredit,
-          outflows: activeColumns.reduce((acc, col) => {
+          outflows: ledgerColumns.reduce((acc, col) => {
             acc[col.id] = r.outflows[col.id] || 0;
             return acc;
           }, {} as Record<string, number>),
@@ -534,7 +533,7 @@ export function AccountPage({
         employerMatchStartDate: draftAccount.employerMatchStartDate || '',
         employerMatchAmount: String(draftAccount.employerMatchAmount || 0),
         employerMatchPercent: String(draftAccount.employerMatchPercent || 0),
-        columns: columnsPayload,
+        columns: ledgerColumns,
         monthlyRecords: recordsPayload,
       };
       const result = await persistAccountDraft(draftInput, selectedAccountId);
@@ -569,11 +568,6 @@ export function AccountPage({
 
     try {
       const modalColumns = modalDraft.columns.filter((col) => !col.isDeleted);
-      const columnsPayload = modalColumns.map((col) => ({
-        id: col.id,
-        name: col.name,
-        icon: col.icon,
-      }));
 
       const startDate = modalDraft.startDate || `${calendarStart(currentYear)}-01`;
       const initialRecordsYear = Math.max(currentYear, yearOf(startDate));
@@ -634,7 +628,7 @@ export function AccountPage({
           modalDraft.type === 'Investment'
             ? String(Math.min(Math.max(Number(modalDraft.employerMatchPercent) || 0, 0), 50))
             : '0',
-        columns: columnsPayload,
+        columns: modalColumns,
         monthlyRecords: recordsPayload,
       };
 
@@ -687,14 +681,16 @@ export function AccountPage({
     setIsDirty(true);
   };
 
-  const updateOutflowCell = (month: ProjectionMonth, colId: string, value: string, fillDown = false) => {
+  const updateOutflowCell = (month: ProjectionMonth, column: AccountColumn, value: string, fillDown = false) => {
     const amount = parseMoneyInput(value);
-    const months = fillDown ? projectionMonths.filter((item) => item.dateCode >= month.dateCode) : [month];
+    const candidateMonths = fillDown ? projectionMonths.filter((item) => item.dateCode >= month.dateCode) : [month];
+    const months = candidateMonths.filter(({ dateCode }) => isLedgerColumnActive(column, dateCode));
+    if (!months.length) return;
     setDraftAccount((previous) => previous && {
       ...previous,
       monthlyRecords: updateProjectionRecords(previous.monthlyRecords, months, (record) => ({
         ...record,
-        outflows: { ...record.outflows, [colId]: amount },
+        outflows: { ...record.outflows, [column.id]: amount },
       })),
     });
     setIsDirty(true);
@@ -748,7 +744,9 @@ export function AccountPage({
             icon: 'payments',
           },
         ];
-    const monthlyRecords = updateProjectionRecords(draftAccount.monthlyRecords, projectionMonths, (record) => ({
+    const activeMonths = projectionMonths.filter(({ dateCode }) =>
+      !existingColumn?.hiddenFromMonth || dateCode < existingColumn.hiddenFromMonth);
+    const monthlyRecords = updateProjectionRecords(draftAccount.monthlyRecords, activeMonths, (record) => ({
       ...record,
       outflows: {
         ...record.outflows,
@@ -777,13 +775,35 @@ export function AccountPage({
 
   const moveAccountColumn = (columnId: string, direction: -1 | 1) => {
     if (!draftAccount) return;
+    const visibleIndex = visibleColumns.findIndex((column) => column.id === columnId);
+    const neighbor = visibleColumns[visibleIndex + direction];
+    if (visibleIndex < 0 || !neighbor) return;
     const columns = [...draftAccount.columns];
     const index = columns.findIndex((column) => column.id === columnId);
-    const nextIndex = index + direction;
-    if (index < 0 || nextIndex < 0 || nextIndex >= columns.length) return;
+    const nextIndex = columns.findIndex((column) => column.id === neighbor.id);
 
     const [column] = columns.splice(index, 1);
     columns.splice(nextIndex, 0, column);
+    setDraftAccount({ ...draftAccount, columns });
+    setIsDirty(true);
+  };
+
+  const closeColumnVisibility = () => {
+    setIsColumnVisibilityOpen(false);
+    manageColumnsButton.current?.focus();
+  };
+
+  const saveColumnVisibility = (hideMonths: Record<string, string>) => {
+    closeColumnVisibility();
+    if (!draftAccount) return;
+    const columns = draftAccount.columns.map((column) => {
+      if (column.isDeleted) return column;
+      const hideMonth = hideMonths[column.id];
+      return hideMonth === undefined || hideMonth === (column.hiddenFromMonth ?? '')
+        ? column
+        : { ...column, hiddenFromMonth: hideMonth || null };
+    });
+    if (columns.every((column, index) => column === draftAccount.columns[index])) return;
     setDraftAccount({ ...draftAccount, columns });
     setIsDirty(true);
   };
@@ -814,9 +834,11 @@ export function AccountPage({
   };
 
   // Active columns are owned by the account so each account can keep a distinct ledger shape.
-  const activeColumns = useMemo(() => {
+  const ledgerColumns = useMemo(() => {
     return (draftAccount?.columns || []).filter((col) => !col.isDeleted);
   }, [draftAccount]);
+  const visibleColumns = ledgerColumns.filter((column) =>
+    projectionMonths.some(({ dateCode }) => isLedgerColumnActive(column, dateCode)));
   const isSavingsLedger = draftAccount?.type === 'Savings';
 
   // Simulation calculations with dynamic balance realization and cascading
@@ -1668,6 +1690,10 @@ export function AccountPage({
         </div>
       )}
 
+      {isColumnVisibilityOpen ? (
+        <BankColumnVisibilityDialog columns={ledgerColumns} onApply={saveColumnVisibility} onClose={closeColumnVisibility} />
+      ) : null}
+
       {!isLoading && !loadError && viewMode === 'account' && (
         draftAccount && draftAccount.id === selectedAccount?.id ? (
           <>
@@ -1743,13 +1769,21 @@ export function AccountPage({
 
               {/* FULL WIDTH LEDGER GRID WITH TIGHT PADDING AND NO FOOTER TOTALS */}
               <div className="excel-table-fullwidth">
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '8px' }}>
+                <div className="bank-ledger-column-actions">
+                  <button
+                    ref={manageColumnsButton}
+                    className="secondary-action"
+                    type="button"
+                    onClick={() => setIsColumnVisibilityOpen(true)}
+                    disabled={isSaving || !ledgerColumns.length}
+                  >
+                    Manage columns
+                  </button>
                   <button
                     className="secondary-action"
                     type="button"
                     onClick={openColumnModal}
                     disabled={isSaving}
-                    style={{ minHeight: '30px', padding: '0 10px', fontSize: '0.75rem' }}
                   >
                     Add
                   </button>
@@ -1797,14 +1831,15 @@ export function AccountPage({
                           </FinanceTableHeaderCell>
                         ) : null}
                         {/* Active category columns */}
-                        {activeColumns.map((col, index) => (
+                        {visibleColumns.map((col, index) => (
                           <FinanceTableHeaderCell
                             key={col.id}
                             icon={col.icon}
                             isEditable
                             title={col.name}
                             isMoveLeftDisabled={isSaving || index === 0}
-                            isMoveRightDisabled={isSaving || index === activeColumns.length - 1}
+                            isMoveRightDisabled={isSaving || index === visibleColumns.length - 1}
+                            removeLabel={`Remove ${col.name} permanently`}
                             onMoveLeft={() => moveAccountColumn(col.id, -1)}
                             onMoveRight={() => moveAccountColumn(col.id, 1)}
                             onRemove={isSaving ? undefined : () => removeAccountColumn(col.id)}
@@ -1908,20 +1943,21 @@ export function AccountPage({
                                 />
                               </td>
                             ) : null}
-                            {activeColumns.map((col) => (
+                            {visibleColumns.map((col) => (
                               <td key={col.id}>
-                                <FinanceMoneyCellInput
+                                {isLedgerColumnActive(col, row.dateCode) ? <FinanceMoneyCellInput
+                                  aria-label={`${col.name} ${row.month}`}
                                   value={row.outflows[col.id] || 0}
                                   formatValue={formatMoney}
-                                  onValueChange={(val) => updateOutflowCell(month, col.id, val)}
+                                  onValueChange={(val) => updateOutflowCell(month, col, val)}
                                   focusId={`outflow-${col.id}-${m}`}
                                   nextFocusId={
                                     m < computedRecords.length - 1 ? `outflow-${col.id}-${m + 1}` : undefined
                                   }
                                   fillDownLabel={`Auto-populate ${col.name} from ${row.month} down`}
-                                  onFillDown={(val) => updateOutflowCell(month, col.id, val, true)}
+                                  onFillDown={(val) => updateOutflowCell(month, col, val, true)}
                                   disabled={isRowReadOnly}
-                                />
+                                /> : <><span aria-hidden="true">—</span><span className="sr-only">Hidden for {row.month}</span></>}
                               </td>
                             ))}
                             {!isSavingsLedger ? (

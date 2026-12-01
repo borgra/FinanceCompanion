@@ -272,6 +272,25 @@ describe('NetWorthPage', () => {
     await user.click(await screen.findByRole('button', { name: 'Snapshot' }));
     expect(within(screen.getByRole('row', { name: /Aug-27/ })).getAllByText('$750.00')).toHaveLength(2);
   });
+
+  it('excludes expired columns from captured banking projections and counts earlier and legacy expenses', async () => {
+    vi.setSystemTime(new Date(2026, 1, 15, 12));
+    const records = defaultMonthlyRecords();
+    records[0].outflows = { loan: 100 };
+    records[1].outflows = { loan: 200, rent: 50 };
+    const checking = account({
+      id: 'checking',
+      name: 'Checking',
+      startingBalance: 1000,
+      columns: [{ id: 'loan', name: 'Student Loan', hiddenFromMonth: '2026-02' }],
+      monthlyRecords: records,
+    });
+    render(<NetWorthPage accountRepository={createMockAccountRepository({ initialAccounts: [checking] })} incomeRepository={createMockIncomeSourceRepository()} holdingRepository={createMockHoldingRepository()} netWorthRepository={createMockNetWorthRepository(0)} />);
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Snapshot' }));
+    expect(within(screen.getByRole('row', { name: /Feb-26/ })).getAllByText('$850.00')).toHaveLength(2);
+  });
+
   it('captures a legitimate zero holdings value instead of the investment starting balance', async () => {
     vi.setSystemTime(new Date(2026, 7, 15, 12));
     const user = userEvent.setup();

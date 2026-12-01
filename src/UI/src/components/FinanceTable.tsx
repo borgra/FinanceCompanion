@@ -201,6 +201,7 @@ export function FinanceTableHeaderCell({
             className="link-button"
             type="button"
             aria-label={resolvedRemoveLabel}
+            title={removeLabel}
             onClick={onRemove}
             style={{ minHeight: 'auto', padding: 0 }}
           >
