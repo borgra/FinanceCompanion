@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from app.domain.models import ContributionPlan, ExpenseChange, RetirementPlan, SocialSecurityPlan
+from app.domain.models import ContributionPlan, ExpenseChange, PayOverride, PaySchedule, RetirementPlan, SocialSecurityPlan
 from app.infrastructure.local_json_store import LocalJsonDataStore
 
 
@@ -29,6 +29,23 @@ def test_retirement_plan_survives_store_restart(tmp_path):
     second = LocalJsonDataStore('local@example.test', path)
     restored = second.retirement_plans['user-steve']
     assert restored == plan()
+
+
+def test_pay_schedule_survives_store_restart_alongside_legacy_sources(tmp_path):
+    path = tmp_path / 'finance.json'
+    first = LocalJsonDataStore('local@example.test', path)
+    primary, side, *_ = first.income_sources['user-steve']
+    primary.pay_schedule = PaySchedule('2026-01-02', [
+        PayOverride('2026-01-02', date='2026-01-01'),
+        PayOverride('2026-01-16', amount=1924.25),
+    ])
+    first.save()
+    legacy_payload = json.loads(path.read_text())
+    del legacy_payload['income_sources']['user-steve'][1]['paySchedule']
+    path.write_text(json.dumps(legacy_payload))
+
+    second = LocalJsonDataStore('local@example.test', path)
+    assert second.income_sources['user-steve'][:2] == [primary, side]
 
 
 @pytest.mark.parametrize('mutation', [

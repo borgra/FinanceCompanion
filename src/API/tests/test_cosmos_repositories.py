@@ -15,6 +15,8 @@ from app.domain.models import (
     IncomeSource,
     MonthlyRecord,
     NetWorth,
+    PayOverride,
+    PaySchedule,
     SecurityMetadata,
     SecurityPayoutDetails,
 )
@@ -180,6 +182,7 @@ def test_income_source_list_for_user(mock_table_client):
     assert sources[0].name == "Job 1"
     assert len(sources[0].periods) == 1
     assert sources[0].periods[0].id == "p1"
+    assert sources[0].pay_schedule is None
     mock_table_client.query_entities.assert_called_once_with("PartitionKey eq 'user-123'")
 
 
@@ -194,6 +197,7 @@ def test_income_source_create_for_user(mock_table_client):
         status="Active",
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-01T00:00:00Z",
+        pay_schedule=PaySchedule("2026-01-31", [PayOverride("2026-02-28", date="2026-02-27", amount=5000.25)]),
     )
     
     created = repo.create_for_user("user-123", source)
@@ -203,6 +207,23 @@ def test_income_source_create_for_user(mock_table_client):
     assert entity["PartitionKey"] == "user-123"
     assert entity["RowKey"] == "income_source:source-1"
     assert "p1" in entity["periodsJson"]
+    mock_table_client.query_entities.return_value = [entity]
+    assert repo.list_for_user("user-123") == [source]
+
+    mock_table_client.get_entity.return_value = {**entity, "status": "Inactive"}
+    updated = repo.set_status_for_user("user-123", source.id, "Inactive")
+    status_patch = mock_table_client.update_entity.call_args
+    assert status_patch.kwargs["mode"] == UpdateMode.MERGE
+    assert set(status_patch.args[0]) == {"PartitionKey", "RowKey", "status", "updatedAt"}
+    assert updated.status == "Inactive"
+    assert updated.pay_schedule == source.pay_schedule
+
+    source.pay_schedule = None
+    repo.update_for_user("user-123", source.id, source)
+    cleared_entity = mock_table_client.upsert_entity.call_args[0][0]
+    mock_table_client.query_entities.return_value = [cleared_entity]
+    assert cleared_entity["payScheduleJson"] == "null"
+    assert repo.list_for_user("user-123") == [source]
 
 
 # --- BudgetRepository Tests ---

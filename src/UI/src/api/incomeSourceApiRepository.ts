@@ -4,6 +4,8 @@ import { HttpClient } from './httpClient';
 
 const draftToPayload = (draft: IncomeSourceDraft) => ({
   name: draft.name.trim(),
+  cadence: draft.cadence,
+  paySchedule: draft.paySchedule ?? null,
   periods: draft.periods.map((period) => ({
     id: period.id,
     startDate: period.startDate,

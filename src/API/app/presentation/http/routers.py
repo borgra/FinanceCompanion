@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.domain.dividend_research import DividendResearchProviderError, DividendResearchValidationError
 from app.domain.exceptions import AuthenticationError, DomainError, NotFoundError, ResearchRateLimitError, ResearchControlUnavailableError, ResearchConflictError
+from app.domain.exceptions import ValidationError as DomainValidationError
 from app.infrastructure.alpha_vantage_security_details import SecurityDetailsUnavailableError
 from app.infrastructure.alpha_vantage_security_search import SecuritySearchUnavailableError
 from app.domain.models import Account, BudgetCategory, BudgetSubCategory, NetWorth
@@ -273,7 +274,11 @@ def create_income_source(request: IncomeSourceUpsertRequest, user=Depends(requir
         created_at=timestamp,
         updated_at=timestamp,
     )
-    return to_income_source_payload(container.create_income_source.execute(user.user_id, source))
+    try:
+        saved = container.create_income_source.execute(user.user_id, source)
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return to_income_source_payload(saved)
 
 
 @router.put("/income-sources/{source_id}", response_model=IncomeSourcePayload)
@@ -286,8 +291,13 @@ def update_income_source(source_id: str, request: IncomeSourceUpsertRequest, use
         payload=request,
         created_at=existing.created_at,
         updated_at=now_iso(),
+        existing=existing,
     )
-    return to_income_source_payload(container.update_income_source.execute(user.user_id, source_id, source))
+    try:
+        saved = container.update_income_source.execute(user.user_id, source_id, source)
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return to_income_source_payload(saved)
 
 
 @router.post("/income-sources/{source_id}/status", response_model=IncomeSourcePayload)

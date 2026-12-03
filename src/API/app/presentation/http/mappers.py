@@ -14,6 +14,8 @@ from app.domain.models import (
     IncomePeriod,
     IncomeSource,
     MonthlyRecord,
+    PayOverride,
+    PaySchedule,
     SecurityMetadata,
     SecurityPayoutDetails,
     User,
@@ -33,6 +35,7 @@ from app.presentation.http.schemas import (
     IncomeSourcePayload,
     IncomeSourceUpsertRequest,
     MonthlyRecordPayload,
+    PaySchedulePayload,
     SecurityMetadataPayload,
     SecurityPayoutDetailsPayload,
     SecurityDetailsRefreshResultPayload,
@@ -60,16 +63,32 @@ def to_income_period(payload: IncomePeriodPayload) -> IncomePeriod:
     )
 
 
-def to_income_source(source_id: str, payload: IncomeSourceUpsertRequest, created_at: str, updated_at: str) -> IncomeSource:
+def to_income_source(
+    source_id: str,
+    payload: IncomeSourceUpsertRequest,
+    created_at: str,
+    updated_at: str,
+    existing: IncomeSource | None = None,
+) -> IncomeSource:
+    pay_schedule = existing.pay_schedule if existing and "pay_schedule" not in payload.model_fields_set else None
+    if payload.pay_schedule is not None:
+        pay_schedule = PaySchedule(
+            start_date=payload.pay_schedule.start_date,
+            overrides=[
+                PayOverride(scheduled_date=item.scheduled_date, date=item.date, amount=item.amount)
+                for item in payload.pay_schedule.overrides
+            ],
+        )
     return IncomeSource(
         id=source_id,
         name=payload.name,
-        type="Salary",
-        cadence="Bi-weekly",
+        type=existing.type if existing else "Salary",
+        cadence=payload.cadence or (existing.cadence if existing else "Bi-weekly"),
         periods=[to_income_period(period) for period in payload.periods],
         status=payload.status,
         created_at=created_at,
         updated_at=updated_at,
+        pay_schedule=pay_schedule,
     )
 
 
@@ -92,6 +111,7 @@ def to_income_source_payload(source: IncomeSource) -> IncomeSourcePayload:
         status=source.status,
         created_at=source.created_at,
         updated_at=source.updated_at,
+        pay_schedule=PaySchedulePayload(**asdict(source.pay_schedule)) if source.pay_schedule else None,
     )
 
 

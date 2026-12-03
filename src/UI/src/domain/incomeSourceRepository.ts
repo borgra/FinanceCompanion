@@ -3,7 +3,7 @@ import type {
   IncomeSourceDraft,
   IncomeSourceStatus,
 } from './incomeSource';
-import { salaryIncomeCadence, salaryIncomeType } from './incomeSource';
+import { copyPaySchedule, salaryIncomeCadence, salaryIncomeType } from './incomeSource';
 
 export type IncomeSourceRepository = {
   listIncomeSources: () => Promise<IncomeSource[]>;
@@ -33,7 +33,7 @@ const normalizeOptionalText = (value: string) => {
 const draftToSourceFields = (draft: IncomeSourceDraft) => ({
   name: draft.name.trim(),
   type: salaryIncomeType,
-  cadence: salaryIncomeCadence,
+  paySchedule: draft.paySchedule ? copyPaySchedule(draft.paySchedule) : null,
   periods: draft.periods
     .map((period) => ({
       id: period.id,
@@ -46,14 +46,17 @@ const draftToSourceFields = (draft: IncomeSourceDraft) => ({
   status: draft.status,
 });
 
-const cloneSources = (sources: IncomeSource[]) =>
-  sources.map((source) => ({ ...source }));
+const cloneSource = (source: IncomeSource): IncomeSource => ({
+  ...source,
+  periods: source.periods.map((period) => ({ ...period })),
+  paySchedule: source.paySchedule ? copyPaySchedule(source.paySchedule) : source.paySchedule,
+});
 
 export function createMockIncomeSourceRepository({
   initialSources = [],
   shouldFail = () => false,
 }: MockIncomeSourceRepositoryOptions = {}): IncomeSourceRepository {
-  let sources = cloneSources(initialSources);
+  let sources = initialSources.map(cloneSource);
   let nextId = sources.length + 1;
 
   const commit = async <T>(operation: () => T): Promise<T> => {
@@ -65,20 +68,21 @@ export function createMockIncomeSourceRepository({
   };
 
   return {
-    listIncomeSources: async () => cloneSources(sources),
+    listIncomeSources: async () => sources.map(cloneSource),
 
     createIncomeSource: (draft) =>
       commit(() => {
         const timestamp = nowIso();
         const source: IncomeSource = {
           id: `income-source-${nextId}`,
+          cadence: draft.cadence ?? salaryIncomeCadence,
           ...draftToSourceFields(draft),
           createdAt: timestamp,
           updatedAt: timestamp,
         };
         nextId += 1;
         sources = [...sources, source];
-        return { ...source };
+        return cloneSource(source);
       }),
 
     updateIncomeSource: (id, draft) =>
@@ -91,10 +95,11 @@ export function createMockIncomeSourceRepository({
         const updated: IncomeSource = {
           ...existing,
           ...draftToSourceFields(draft),
+          cadence: draft.cadence ?? existing.cadence,
           updatedAt: nowIso(),
         };
         sources = sources.map((source) => (source.id === id ? updated : source));
-        return { ...updated };
+        return cloneSource(updated);
       }),
 
     setIncomeSourceStatus: (id, status) =>
@@ -106,7 +111,7 @@ export function createMockIncomeSourceRepository({
 
         const updated = { ...existing, status, updatedAt: nowIso() };
         sources = sources.map((source) => (source.id === id ? updated : source));
-        return { ...updated };
+        return cloneSource(updated);
       }),
   };
 }

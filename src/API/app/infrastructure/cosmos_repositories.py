@@ -25,6 +25,8 @@ from app.domain.models import (
     IncomeSource,
     MonthlyRecord,
     NetWorth,
+    PayOverride,
+    PaySchedule,
     ContributionPlan,
     ExpenseChange,
     RetirementPlan,
@@ -78,6 +80,7 @@ def _user_to_entity(user: User) -> dict:
 
 def _income_source_from_entity(entity: dict) -> IncomeSource:
     periods_data = json.loads(entity.get("periodsJson", "[]"))
+    schedule = json.loads(entity.get("payScheduleJson") or "null")
     periods = [
         IncomePeriod(
             id=p["id"],
@@ -97,6 +100,10 @@ def _income_source_from_entity(entity: dict) -> IncomeSource:
         status=entity["status"],
         created_at=entity["createdAt"],
         updated_at=entity["updatedAt"],
+        pay_schedule=PaySchedule(
+            start_date=schedule["start_date"],
+            overrides=[PayOverride(**item) for item in schedule.get("overrides", [])],
+        ) if schedule is not None else None,
     )
 
 
@@ -112,6 +119,7 @@ def _income_source_to_entity(user_id: str, source: IncomeSource) -> dict:
         "createdAt": source.created_at,
         "updatedAt": source.updated_at,
         "periodsJson": json.dumps([asdict(p) for p in source.periods]),
+        "payScheduleJson": json.dumps(asdict(source.pay_schedule) if source.pay_schedule is not None else None),
     }
 
 
@@ -673,18 +681,18 @@ class CosmosIncomeSourceRepository:
         return deepcopy(source)
 
     def set_status_for_user(self, user_id: str, source_id: str, status: str) -> IncomeSource:
+        row_key = f"income_source:{source_id}"
         try:
-            entity = self._client.get_entity(user_id, f"income_source:{source_id}")
+            self._client.update_entity({
+                "PartitionKey": user_id,
+                "RowKey": row_key,
+                "status": status,
+                "updatedAt": now_iso(),
+            }, mode=UpdateMode.MERGE)
+            entity = self._client.get_entity(user_id, row_key)
         except ResourceNotFoundError as exc:
             raise NotFoundError("Income source not found.") from exc
-
-        source = _income_source_from_entity(entity)
-        source.status = status
-        source.updated_at = now_iso()
-        
-        updated_entity = _income_source_to_entity(user_id, source)
-        self._client.upsert_entity(updated_entity)
-        return source
+        return _income_source_from_entity(entity)
 
 
 class CosmosBudgetRepository:

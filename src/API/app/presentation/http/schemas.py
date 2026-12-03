@@ -3,9 +3,21 @@ from __future__ import annotations
 import json
 from datetime import date
 from decimal import Decimal
-from typing import Any, Literal
+from math import isfinite
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    SerializerFunctionWrapHandler,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from app.domain.models.account import (
@@ -13,6 +25,7 @@ from app.domain.models.account import (
     normalize_yearly_contribution_changes,
     supports_yearly_contribution_changes,
 )
+from app.domain.models.income_source import PayCadence
 
 
 class CamelModel(BaseModel):
@@ -45,6 +58,57 @@ class IncomePeriodPayload(CamelModel):
     end_date: str | None = Field(default=None, serialization_alias="endDate")
 
 
+def _validate_pay_date(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+PayScheduleDate = Annotated[
+    str,
+    Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),
+    AfterValidator(_validate_pay_date),
+]
+
+
+class PayOverridePayload(CamelModel):
+    scheduled_date: PayScheduleDate
+    date: PayScheduleDate | None = None
+    amount: FiniteFloat | None = Field(default=None, ge=0, strict=True)
+
+    @field_validator("amount", mode="wrap")
+    @classmethod
+    def validate_amount(cls, value: object, handler: ValidatorFunctionWrapHandler) -> float | None:
+        # FastAPI echoes invalid input in the response, which must remain valid JSON.
+        if isinstance(value, float) and not isfinite(value):
+            value = str(value)
+        amount = handler(value)
+        if amount is not None and Decimal(str(amount)).as_tuple().exponent < -2:
+            raise ValueError("Pay amounts must be entered to the nearest cent.")
+        return amount
+
+    @model_validator(mode="after")
+    def validate_override(self) -> PayOverridePayload:
+        if self.date is None and self.amount is None:
+            raise ValueError("A pay override needs a date or an amount.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_override(self, handler: SerializerFunctionWrapHandler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class PaySchedulePayload(CamelModel):
+    start_date: PayScheduleDate
+    overrides: list[PayOverridePayload] = Field(default_factory=list)
+
+    @field_validator("overrides")
+    @classmethod
+    def validate_unique_pay_dates(cls, overrides: list[PayOverridePayload]) -> list[PayOverridePayload]:
+        if len({item.scheduled_date for item in overrides}) != len(overrides):
+            raise ValueError("Only one override is allowed per scheduled pay date.")
+        return overrides
+
+
 class IncomeSourcePayload(CamelModel):
     id: str
     name: str
@@ -54,12 +118,15 @@ class IncomeSourcePayload(CamelModel):
     status: str
     created_at: str = Field(serialization_alias="createdAt")
     updated_at: str = Field(serialization_alias="updatedAt")
+    pay_schedule: PaySchedulePayload | None = None
 
 
 class IncomeSourceUpsertRequest(CamelModel):
     name: str
     periods: list[IncomePeriodPayload]
     status: str
+    cadence: PayCadence | None = None
+    pay_schedule: PaySchedulePayload | None = None
 
 
 class IncomeSourceStatusRequest(CamelModel):

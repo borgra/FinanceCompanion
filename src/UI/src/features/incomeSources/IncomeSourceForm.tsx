@@ -1,17 +1,18 @@
-import type { FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   emptyIncomePeriodDraft,
-  salaryIncomeCadence,
   salaryIncomeType,
   type IncomePeriodDraft,
   type IncomeSource,
   type IncomeSourceDraft,
 } from '../../domain/incomeSource';
+import { PayScheduleEditor } from './PayScheduleEditor';
+import { draftWithPaycheckEdits, type PaycheckEditIssue, type PaycheckEdits } from './paycheckEdits';
 import {
   calculateMonthlyAmount,
   calculateYearlyNetAmount,
 } from './salaryPeriodUtils';
-import type { IncomePeriodFormErrors, IncomeSourceFormErrors } from './validation';
+import { validateIncomeSourceDraft, type IncomePeriodFormErrors, type IncomeSourceFormErrors } from './validation';
 
 type IncomeSourceFormProps = {
   draft: IncomeSourceDraft;
@@ -25,7 +26,8 @@ type IncomeSourceFormProps = {
   layout?: 'standalone' | 'embedded';
   presentation?: 'page' | 'inline';
   onChange: (draft: IncomeSourceDraft) => void;
-  onSubmit: () => void;
+  onPendingPaycheckEditChange: (hasChanges: boolean) => void;
+  onSubmit: (draft: IncomeSourceDraft) => void;
   onCancel: () => void;
 };
 
@@ -41,9 +43,12 @@ export function IncomeSourceForm({
   layout = 'standalone',
   presentation = 'page',
   onChange,
+  onPendingPaycheckEditChange,
   onSubmit,
   onCancel,
 }: IncomeSourceFormProps) {
+  const [paycheckEdits, setPaycheckEdits] = useState<PaycheckEdits>(() => new Map());
+  const [paycheckIssue, setPaycheckIssue] = useState<PaycheckEditIssue>();
   const title =
     mode === 'create' ? 'Add income source' : `Edit ${source?.name ?? 'source'}`;
 
@@ -77,7 +82,23 @@ export function IncomeSourceForm({
 
   const submitForm = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    onSubmit();
+    if (isSaving) return;
+    if (paycheckEdits.size > 0) {
+      const { sourceErrors, periodErrors } = validateIncomeSourceDraft(draft);
+      const hasSourceErrors = Object.keys(sourceErrors).some((field) => field !== 'payScheduleOverrides');
+      if (hasSourceErrors || periodErrors.some((errors) => Object.keys(errors).length > 0)) {
+        setPaycheckIssue(undefined);
+        onSubmit(draft);
+        return;
+      }
+    }
+    const result = draftWithPaycheckEdits(draft, paycheckEdits);
+    if ('issue' in result) {
+      setPaycheckIssue(result.issue);
+      return;
+    }
+    setPaycheckIssue(undefined);
+    onSubmit(result.draft);
   };
 
   const formContent = (
@@ -127,15 +148,10 @@ export function IncomeSourceForm({
             <strong>{salaryIncomeType}</strong>
           </div>
 
-          <div className="read-only-field" aria-label="Cadence">
-            <span>Cadence</span>
-            <strong>{salaryIncomeCadence}</strong>
-          </div>
-
           <section className="period-section full-width" aria-label="Income periods">
             <div className="period-section-header">
               <h2>Income periods</h2>
-              <button className="secondary-action" type="button" onClick={addPeriod}>
+              <button className="secondary-action" disabled={isSaving} type="button" onClick={addPeriod}>
                 <span className="material-symbols-outlined" aria-hidden="true">add</span>
                 Add period
               </button>
@@ -149,6 +165,7 @@ export function IncomeSourceForm({
             <div className="period-list">
               {draft.periods.map((period, index) => (
                 <IncomePeriodEditor
+                  disabled={isSaving}
                   errors={periodErrors[index] ?? {}}
                   index={index}
                   key={period.id}
@@ -160,6 +177,20 @@ export function IncomeSourceForm({
               ))}
             </div>
           </section>
+
+          <PayScheduleEditor
+            draft={draft}
+            errors={errors}
+            edits={paycheckEdits}
+            issue={paycheckIssue}
+            isSaving={isSaving}
+            onChange={onChange}
+            onEditsChange={(edits, changedDate) => {
+              setPaycheckEdits(edits);
+              onPendingPaycheckEditChange(edits.size > 0);
+              setPaycheckIssue((issue) => !changedDate || issue?.scheduledDate === changedDate ? undefined : issue);
+            }}
+          />
 
           <fieldset className="status-field">
             <legend>Status</legend>
@@ -238,6 +269,7 @@ const formatMonthlyAmount = (yearlyAmount: number) =>
   formatMoney(calculateMonthlyAmount(yearlyAmount));
 
 type IncomePeriodEditorProps = {
+  disabled: boolean;
   period: IncomePeriodDraft;
   errors: IncomePeriodFormErrors;
   index: number;
@@ -247,6 +279,7 @@ type IncomePeriodEditorProps = {
 };
 
 function IncomePeriodEditor({
+  disabled,
   period,
   errors,
   index,
@@ -276,14 +309,14 @@ function IncomePeriodEditor({
       <div className="period-card-header">
         <h3>Period {index + 1}</h3>
         {removable ? (
-          <button className="link-button link-button-danger" type="button" onClick={onRemove}>
+          <button className="link-button link-button-danger" disabled={disabled} type="button" onClick={onRemove}>
             <span className="material-symbols-outlined" aria-hidden="true">delete</span>
             Remove
           </button>
         ) : null}
       </div>
 
-      <div className="period-grid">
+      <fieldset className="compact-fieldset period-grid" disabled={disabled}>
         <label className="field">
           <span>Start date</span>
           <input
@@ -364,7 +397,7 @@ function IncomePeriodEditor({
             </span>
           ) : null}
         </label>
-      </div>
+      </fieldset>
 
       <div className="salary-summary" aria-live="polite">
         <div>

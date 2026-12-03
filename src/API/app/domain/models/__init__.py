@@ -3,7 +3,7 @@ from .account_column import AccountColumn
 from .budget_category import BudgetCategory
 from .budget_sub_category import BudgetSubCategory
 from .income_period import IncomePeriod
-from .income_source import IncomeSource
+from .income_source import IncomeSource, PayOverride, PaySchedule
 from .holding import Holding, HoldingAccountPosition
 from app.domain.dividend_research import (
     DividendResearchAction,
@@ -27,6 +27,8 @@ __all__ = [
     "BudgetSubCategory",
     "IncomePeriod",
     "IncomeSource",
+    "PayOverride",
+    "PaySchedule",
     "Holding",
     "ContributionPlan",
     "ExpenseChange",

@@ -24,7 +24,10 @@ import {
   emptyAccountDraft,
   toAccountDraft,
 } from '../domain/account';
-import { emptyProjectionRecord, isLedgerColumnActive, updateProjectionRecords } from '../domain/bankProjectionPeriod';
+import {
+  activeAssignedIncomeSources, emptyProjectionRecord, isLedgerColumnActive,
+  scheduledIncomeForMonth, type ScheduledIncomeTransaction, updateProjectionRecords,
+} from '../domain/bankProjectionPeriod';
 import {
   type ProjectionMode, type ProjectionMonth, calendarStart, createProjectionPeriod, formatProjectionMonth,
   monthDistance, projectionMonth, projectionMonthsFrom, recordMonthCode, yearOf,
@@ -82,15 +85,10 @@ const formatMoney = (amount: number) => {
 
 const parseMoneyInput = (value: string) => Number(value.replace(/[$,\s]/g, '')) || 0;
 
-const getMonthlyNetIncomeForMonth = (
-  sources: IncomeSource[],
-  monthCode: string,
-  assignedIncomeSourceIds: string[],
-): number => {
+const legacyMonthlyNetIncome = (sources: IncomeSource[], monthCode: string): number => {
   let totalNet = 0;
-  const assignedIds = new Set(assignedIncomeSourceIds);
-  const activeSources = sources.filter((s) => s.status === 'Active' && assignedIds.has(s.id));
-  for (const source of activeSources) {
+  for (const source of sources) {
+    if (source.paySchedule) continue;
     const period = source.periods.find((p) => {
       const startMonth = p.startDate.slice(0, 7);
       const endMonth = p.endDate ? p.endDate.slice(0, 7) : '9999-12';
@@ -104,6 +102,22 @@ const getMonthlyNetIncomeForMonth = (
     }
   }
   return Math.round(totalNet);
+};
+
+const creditForAccountRecord = (
+  incomeSources: IncomeSource[],
+  monthCode: string | undefined,
+  account: Pick<Account, 'type' | 'startDate' | 'assignedIncomeSourceIds'>,
+  savedCredit: number,
+): number => {
+  if (account.type === 'Savings') return Number(savedCredit) || 0;
+  if (!monthCode) return savedCredit;
+  if (monthCode < openingMonth(account)) return 0;
+  const sources = activeAssignedIncomeSources(incomeSources, account.assignedIncomeSourceIds || []);
+  return sumMoney(
+    legacyMonthlyNetIncome(sources, monthCode),
+    scheduledIncomeForMonth(sources, monthCode, account.startDate).total,
+  );
 };
 
 const sortAccounts = (items: Account[]) =>
@@ -144,6 +158,8 @@ type ComputedRecord = {
   dateCode: string;
   start: number;
   credit: number;
+  scheduledIncome: number;
+  scheduledTransactions: ScheduledIncomeTransaction[];
   additionalIncome: number;
   outflows: Record<string, number>;
   expenses: number;
@@ -163,7 +179,7 @@ const computeAccountRecords = (
 ): Map<string, ComputedRecord> => {
   let currentStart = 0;
   const startCode = openingMonth(account);
-  const assignedIncomeSourceIds = account.assignedIncomeSourceIds || [];
+  const assignedIncomeSources = activeAssignedIncomeSources(incomeSources, account.assignedIncomeSourceIds || []);
   const savedRecords = new Map(account.monthlyRecords.map((record) => [recordMonthCode(record.month), record]));
   const firstCalculatedMonth = startCode < firstMonth ? startCode : firstMonth;
   const computedRecords = new Map<string, ComputedRecord>();
@@ -174,9 +190,14 @@ const computeAccountRecords = (
     const { name, dateCode } = projectionMonth(firstCalculatedMonth, offset);
     const record = dateCode >= startCode ? savedRecords.get(dateCode) : undefined;
     const start = dateCode === startCode ? Number(account.startingBalance) || 0 : currentStart;
-    const credit = account.type === 'Savings'
+    const isSavings = account.type === 'Savings';
+    const scheduled = dateCode >= startCode
+      ? scheduledIncomeForMonth(assignedIncomeSources, dateCode, account.startDate)
+      : { total: 0, transactions: [] };
+    const credit = isSavings
       ? Number(record?.credit) || 0
-      : dateCode >= startCode ? getMonthlyNetIncomeForMonth(incomeSources, dateCode, assignedIncomeSourceIds) : 0;
+      : dateCode >= startCode ? sumMoney(legacyMonthlyNetIncome(assignedIncomeSources, dateCode), scheduled.total) : 0;
+    const separateScheduledIncome = isSavings ? scheduled.total : 0;
     const additionalIncome = account.type === 'Checking' ? Number(record?.additionalIncome) || 0 : 0;
     const outflows: Record<string, number> = {};
     let expenses = 0;
@@ -190,8 +211,7 @@ const computeAccountRecords = (
 
     const invest = Number(record?.invest) || 0;
     const savings = Number(record?.savings) || 0;
-    const isSavings = account.type === 'Savings';
-    const net = sumMoney(start, credit, additionalIncome, -expenses, -invest, isSavings ? savings : -savings);
+    const net = sumMoney(start, credit, separateScheduledIncome, additionalIncome, -expenses, -invest, isSavings ? savings : -savings);
     currentStart = net;
 
     if (dateCode < firstMonth) continue;
@@ -200,11 +220,13 @@ const computeAccountRecords = (
       dateCode,
       start,
       credit,
+      scheduledIncome: separateScheduledIncome,
+      scheduledTransactions: scheduled.transactions,
       additionalIncome,
       outflows,
       expenses,
       subtotal:
-        sumMoney(start, credit, additionalIncome, -expenses, isSavings ? savings : 0),
+        sumMoney(start, credit, separateScheduledIncome, additionalIncome, -expenses, isSavings ? savings : 0),
       invest,
       savings,
       net,
@@ -495,18 +517,9 @@ export function AccountPage({
     setSaveError(undefined);
     try {
       const recordsPayload = draftAccount.monthlyRecords.map((r) => {
-        const monthCode = recordMonthCode(r.month);
-        const derivedCredit =
-          draftAccount.type === 'Savings'
-            ? Number(r.credit) || 0
-            : monthCode ? getMonthlyNetIncomeForMonth(
-                incomeSources,
-                monthCode,
-                draftAccount.assignedIncomeSourceIds || [],
-              ) : r.credit;
         return {
           ...r,
-          credit: derivedCredit,
+          credit: creditForAccountRecord(incomeSources, recordMonthCode(r.month), draftAccount, r.credit),
           outflows: ledgerColumns.reduce((acc, col) => {
             acc[col.id] = r.outflows[col.id] || 0;
             return acc;
@@ -574,19 +587,15 @@ export function AccountPage({
       const records = isEditingAccount
         ? modalDraft.monthlyRecords
         : projectionMonthsFrom(calendarStart(initialRecordsYear)).map(emptyProjectionRecord);
+      const previousType = accounts.find(({ id }) => id === modalAccountId)?.type;
+      const convertingToSavings = modalDraft.type === 'Savings' && previousType === 'Checking';
+      const creditAccount = { ...modalDraft, startDate };
       const recordsPayload = records.map((r) => {
-        const monthCode = recordMonthCode(r.month);
-        const derivedCredit =
-          modalDraft.type === 'Savings'
-            ? Number(r.credit) || 0
-            : monthCode ? getMonthlyNetIncomeForMonth(
-                incomeSources,
-                monthCode,
-                modalDraft.assignedIncomeSourceIds,
-              ) : r.credit;
         return {
           ...r,
-          credit: derivedCredit,
+          credit: creditForAccountRecord(
+            incomeSources, recordMonthCode(r.month), creditAccount, convertingToSavings ? 0 : r.credit,
+          ),
           outflows: modalColumns.reduce((acc, col) => {
             acc[col.id] = r.outflows[col.id] || 0;
             return acc;
@@ -850,6 +859,8 @@ export function AccountPage({
     () => projectionMonths.flatMap(({ dateCode }) => draftProjections?.get(dateCode) ?? []),
     [draftProjections, projectionMonths],
   );
+  const scheduledTransactions = computedRecords.flatMap((row) => row.scheduledTransactions);
+  const showSavingsScheduledIncome = isSavingsLedger && scheduledTransactions.length > 0;
   const currentProjectionMonth = projectionMonth(currentMonthCode);
   const currentDraftProjection = draftProjections?.get(currentMonthCode);
   const minimumCurrentAmount = draftAccount?.id === selectedAccount?.id && draftAccount && currentDraftProjection
@@ -872,12 +883,14 @@ export function AccountPage({
   // Overall sums/averages for KPIs and Summary Table footer
   const summaryTotals = useMemo(() => {
     let creditSum = 0;
+    let scheduledIncomeSum = 0;
     let expenseSum = 0;
     let investSum = 0;
     let savingsSum = 0;
     
     computedRecords.forEach((r) => {
-      creditSum += r.credit + r.additionalIncome;
+      creditSum = sumMoney(creditSum, r.credit, r.additionalIncome);
+      scheduledIncomeSum = sumMoney(scheduledIncomeSum, r.scheduledIncome);
       expenseSum += r.expenses;
       investSum += r.invest;
       savingsSum += r.savings;
@@ -885,17 +898,20 @@ export function AccountPage({
 
     return {
       creditSum,
+      scheduledIncomeSum,
       expenseSum,
       investSum,
       savingsSum,
     };
   }, [computedRecords]);
 
-  const totalMonthlyIncome = useMemo(() => getMonthlyNetIncomeForMonth(
-    incomeSources,
-    currentMonthCode,
-    incomeSources.map(({ id }) => id),
-  ), [incomeSources, currentMonthCode]);
+  const totalMonthlyIncome = useMemo(() => {
+    const activeSources = incomeSources.filter(({ status }) => status === 'Active');
+    return sumMoney(
+      legacyMonthlyNetIncome(activeSources, currentMonthCode),
+      scheduledIncomeForMonth(activeSources, currentMonthCode).total,
+    );
+  }, [incomeSources, currentMonthCode]);
 
   const totalMonthlyBudget = useMemo(() => {
     let sum = 0;
@@ -1737,6 +1753,12 @@ export function AccountPage({
                   </span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: '#34d399' }}>{formatMoney(summaryTotals.creditSum)}</strong>
                 </div>
+                {showSavingsScheduledIncome ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Scheduled Income</span>
+                    <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: '#34d399' }}>{formatMoney(summaryTotals.scheduledIncomeSum)}</strong>
+                  </div>
+                ) : null}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--md-sys-color-on-surface-variant)' }}>Total Expenses</span>
                   <strong style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--md-sys-color-error)' }}>
@@ -1766,6 +1788,29 @@ export function AccountPage({
               ) : null}
               </div>
 
+              {scheduledTransactions.length > 0 ? (
+                <details className="bank-scheduled-income">
+                  <summary>Scheduled income transactions</summary>
+                  <FinanceTable wrapperClassName="bank-scheduled-income-table" aria-label="Scheduled income transactions">
+                    <thead>
+                      <tr>
+                        <FinanceTableHeaderCell>Pay date</FinanceTableHeaderCell>
+                        <FinanceTableHeaderCell>Income source</FinanceTableHeaderCell>
+                        <FinanceTableHeaderCell>Projected deposit</FinanceTableHeaderCell>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {scheduledTransactions.map(({ sourceId, sourceName, scheduledDate, date, amount }) => (
+                        <tr key={`${sourceId}:${scheduledDate}`}>
+                          <td><time dateTime={date}>{date}</time></td>
+                          <td>{sourceName}</td>
+                          <td>{currencyFormatter.format(amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </FinanceTable>
+                </details>
+              ) : null}
 
               {/* FULL WIDTH LEDGER GRID WITH TIGHT PADDING AND NO FOOTER TOTALS */}
               <div className="excel-table-fullwidth">
@@ -1812,12 +1857,18 @@ export function AccountPage({
                           title={
                             isSavingsLedger
                               ? 'Interest earned for this savings account'
-                              : 'Credit inflows, derivable from Income Management rules'
+                              : 'Projected deposits from assigned income sources'
                           }
                           style={{ borderBottom: '2.5px solid #34d399' }}
                         >
                           {isSavingsLedger ? 'Interest' : 'Credit'}
                         </FinanceTableHeaderCell>
+
+                        {showSavingsScheduledIncome ? (
+                          <FinanceTableHeaderCell title="Projected deposits from assigned income sources">
+                            Scheduled Income
+                          </FinanceTableHeaderCell>
+                        ) : null}
 
                         {!isSavingsLedger ? (
                           <FinanceTableHeaderCell
@@ -1924,6 +1975,11 @@ export function AccountPage({
                                 </span>
                               )}
                             </td>
+                            {showSavingsScheduledIncome ? (
+                              <td className="excel-col-credit">
+                                <span className="excel-cell-val">{formatMoney(row.scheduledIncome)}</span>
+                              </td>
+                            ) : null}
                             {!isSavingsLedger ? (
                               <td className="excel-col-credit">
                                 <FinanceMoneyCellInput

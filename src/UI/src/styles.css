@@ -551,14 +551,16 @@ p {
 }
 
 /* Outlined Input Fields styling */
-.field {
+.field,
+.pay-schedule-year {
   display: flex;
   flex-direction: column;
   gap: 6px;
   position: relative;
 }
 
-.field span {
+.field span,
+.pay-schedule-year > label {
   font-family: var(--md-sys-font-display);
   font-size: 0.85rem;
   font-weight: 700;
@@ -2019,7 +2021,7 @@ button.security-result:hover {
 }
 
 .source-form-inline .form-grid {
-  grid-template-columns: minmax(360px, 1fr) minmax(180px, 0.35fr) minmax(180px, 0.35fr);
+  grid-template-columns: minmax(360px, 1fr) minmax(180px, 0.35fr);
 }
 
 /* ==========================================
@@ -2098,6 +2100,89 @@ button.security-result:hover {
   font-size: 1.05rem;
   font-weight: 800;
   color: var(--md-sys-color-secondary);
+}
+
+.pay-schedule-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 12px;
+}
+
+.pay-schedule-year-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pay-schedule-year-input input {
+  text-align: center;
+}
+
+.pay-schedule-preview {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-s);
+  overflow: hidden;
+}
+
+.pay-schedule-total {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.paycheck-table-scroll {
+  max-height: 24rem;
+  overflow: auto;
+}
+
+.paycheck-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.paycheck-table th,
+.paycheck-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  vertical-align: top;
+  text-align: start;
+}
+
+.paycheck-table thead {
+  background: var(--md-sys-color-surface-container);
+}
+
+.paycheck-table tbody th {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.paycheck-table .excel-cell-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-s);
+}
+
+.paycheck-table .excel-cell-input[type='date'] {
+  min-width: 7.5rem;
+  text-align: start;
+}
+
+.paycheck-table .excel-cell-input[type='text'] {
+  min-width: 5.5rem;
+}
+
+.paycheck-table .excel-cell-input[aria-invalid='true'] {
+  border-color: var(--md-sys-color-error);
+}
+
+.paycheck-reset {
+  display: block;
+  margin-top: 4px;
 }
 
 /* ==========================================
@@ -4083,6 +4168,22 @@ button.security-result:hover {
 
 .investment-contribution-change .field:nth-child(2) {
   flex-basis: 9rem;
+}
+
+.bank-scheduled-income {
+  margin-bottom: 16px;
+}
+
+.bank-scheduled-income > summary {
+  cursor: pointer;
+  width: fit-content;
+  font-weight: 600;
+}
+
+.bank-scheduled-income-table {
+  max-block-size: 18rem;
+  margin-block-start: 8px;
+  overflow: auto;
 }
 
 .bank-ledger-column-actions {

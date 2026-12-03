@@ -1,7 +1,8 @@
-import type { IncomeSource, IncomeSourceDraft } from '../../domain/incomeSource';
+import { salaryIncomeCadence, type IncomeSource, type IncomeSourceDraft } from '../../domain/incomeSource';
+import { getIncomeDateBounds, isPayCalendarDate, isPayScheduleDate, isWithinIncomeDateBounds } from '../../domain/paySchedule';
 
 export type IncomeSourceFormErrors = Partial<
-  Record<'name' | 'periods', string>
+  Record<'name' | 'periods' | 'payScheduleStartDate' | 'payScheduleOverrides', string>
 >;
 
 export type IncomePeriodFormErrors = Partial<
@@ -12,6 +13,19 @@ export type IncomeSourceValidationResult = {
   sourceErrors: IncomeSourceFormErrors;
   periodErrors: IncomePeriodFormErrors[];
 };
+
+export function incompatiblePaycheckOverrides({ cadence = salaryIncomeCadence, paySchedule }: IncomeSourceDraft) {
+  if (!paySchedule || !isPayCalendarDate(paySchedule.startDate)) return [];
+  return paySchedule.overrides.filter(({ scheduledDate }) => !isPayScheduleDate(paySchedule.startDate, cadence, scheduledDate));
+}
+
+export function outOfBoundsPaycheckOverrides(
+  { periods, paySchedule }: IncomeSourceDraft,
+  bounds = getIncomeDateBounds(periods),
+) {
+  if (!paySchedule || !bounds) return [];
+  return paySchedule.overrides.filter(({ date }) => date && !isWithinIncomeDateBounds(date, bounds));
+}
 
 export function validateIncomeSourceDraft(
   draft: IncomeSourceDraft,
@@ -25,6 +39,14 @@ export function validateIncomeSourceDraft(
 
   if (draft.periods.length === 0) {
     sourceErrors.periods = 'Add at least one income period.';
+  }
+
+  if (draft.paySchedule && !isPayCalendarDate(draft.paySchedule.startDate)) {
+    sourceErrors.payScheduleStartDate = 'Enter the first payday.';
+  }
+
+  if (incompatiblePaycheckOverrides(draft).length || outOfBoundsPaycheckOverrides(draft).length) {
+    sourceErrors.payScheduleOverrides = 'Resolve the incompatible paycheck edits.';
   }
 
   draft.periods.forEach((period, index) => {

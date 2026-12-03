@@ -7,7 +7,7 @@ import {
 } from '../components/FinanceTable';
 import type { Account } from '../domain/account';
 import { projectionMonthsList } from '../domain/account';
-import { isLedgerColumnActive } from '../domain/bankProjectionPeriod';
+import { activeAssignedIncomeSources, isLedgerColumnActive, scheduledIncomeForMonth } from '../domain/bankProjectionPeriod';
 import { getPensionProjectionRows } from '../domain/pensionProjection';
 import { calendarStart, projectionMonthsFrom } from '../domain/projectionPeriod';
 import type { AccountRepository } from '../domain/accountRepository';
@@ -100,10 +100,10 @@ const sumHoldingValuesForAccount = (accountId: string, holdings: Holding[]) => h
   0,
 );
 
-const getMonthlyNetIncomeForMonth = (
-  sources: IncomeSource[], monthCode: string, assignedIncomeSourceIds: string[],
+const legacyMonthlyNetIncome = (
+  sources: IncomeSource[], monthCode: string,
 ) => sources
-  .filter((source) => source.status === 'Active' && assignedIncomeSourceIds.includes(source.id))
+  .filter((source) => !source.paySchedule)
   .reduce((total, source) => {
     const period = source.periods.find((candidate) => candidate.startDate.slice(0, 7) <= monthCode &&
       (candidate.endDate?.slice(0, 7) ?? '9999-12') >= monthCode) ?? source.periods[source.periods.length - 1];
@@ -119,23 +119,24 @@ const computeBankingValues = (
   const startCode = account.startDate?.slice(0, 7) ?? '2026-01';
   const usesLegacySchedule = account.monthlyRecords.every((record) => projectionMonthsList.includes(record.month));
   const columnsById = new Map(account.columns.map((column) => [column.id, column]));
+  const assignedSources = activeAssignedIncomeSources(incomeSources, account.assignedIncomeSourceIds ?? []);
   return months.map((month) => {
     if (month.dateCode < startCode) return { month: month.name, value: 0 };
     // The original 2026-only schedule projected the same monthly entries in later years.
     const record = usesLegacySchedule
       ? account.monthlyRecords.find((candidate) => candidate.month.slice(0, 3) === month.name.slice(0, 3))
       : account.monthlyRecords.find((candidate) => candidate.month === month.name);
-    if (!record) return { month: month.name, value: currentStart };
+    const scheduledIncome = scheduledIncomeForMonth(assignedSources, month.dateCode, account.startDate).total;
     const credit = account.type === 'Savings'
-      ? Number(record.credit) || 0
-      : getMonthlyNetIncomeForMonth(incomeSources, month.dateCode, account.assignedIncomeSourceIds ?? []) + (account.type === 'Checking' ? Number(record.additionalIncome) || 0 : 0);
-    const expenses = Object.entries(record.outflows ?? {}).reduce((total, [id, amount]) => {
+      ? Number(record?.credit) || 0
+      : record ? legacyMonthlyNetIncome(assignedSources, month.dateCode) + (Number(record.additionalIncome) || 0) : 0;
+    const expenses = Object.entries(record?.outflows ?? {}).reduce((total, [id, amount]) => {
       const column = columnsById.get(id);
       return !column || isLedgerColumnActive(column, month.dateCode) ? total + (Number(amount) || 0) : total;
     }, 0);
     currentStart = account.type === 'Savings'
-      ? currentStart + credit - expenses - (Number(record.invest) || 0) + (Number(record.savings) || 0)
-      : currentStart + credit - expenses - (Number(record.invest) || 0) - (Number(record.savings) || 0);
+      ? currentStart + scheduledIncome + credit - expenses - (Number(record?.invest) || 0) + (Number(record?.savings) || 0)
+      : currentStart + scheduledIncome + credit - expenses - (Number(record?.invest) || 0) - (Number(record?.savings) || 0);
     return { month: month.name, value: currentStart };
   });
 };

@@ -15,6 +15,8 @@ class CreateIncomeSource:
         self._repository = repository
 
     def execute(self, user_id: str, source: IncomeSource) -> IncomeSource:
+        if source.pay_schedule:
+            source.pay_schedule.validate(source.cadence, source.periods)
         return self._repository.create_for_user(user_id, source)
 
 
@@ -23,6 +25,8 @@ class UpdateIncomeSource:
         self._repository = repository
 
     def execute(self, user_id: str, source_id: str, source: IncomeSource) -> IncomeSource:
+        if source.pay_schedule:
+            source.pay_schedule.validate(source.cadence, source.periods)
         return self._repository.update_for_user(user_id, source_id, source)
 
 

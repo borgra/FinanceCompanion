@@ -26,6 +26,32 @@ const account = (overrides: Partial<Account>): Account => ({
 describe('NetWorthPage', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('reflects scheduled bank income even when a month has no saved bank record', async () => {
+    vi.setSystemTime(new Date(2026, 1, 15, 12));
+    const incomeRepository = createMockIncomeSourceRepository();
+    const source = await incomeRepository.createIncomeSource({
+      name: 'Primary job',
+      cadence: 'Monthly',
+      periods: [{ id: 'salary', startDate: '2026-01-01', endDate: '', yearlyGrossAmount: '12000', netPercentage: '100' }],
+      paySchedule: { startDate: '2026-01-31', overrides: [{ scheduledDate: '2026-01-31', date: '2026-02-01', amount: 900.50 }] },
+      status: 'Active',
+    });
+    render(
+      <NetWorthPage
+        accountRepository={createMockAccountRepository({
+          initialAccounts: [account({ startingBalance: 100, assignedIncomeSourceIds: [source.id], monthlyRecords: [] })],
+        })}
+        incomeRepository={incomeRepository}
+        holdingRepository={createMockHoldingRepository()}
+        netWorthRepository={createMockNetWorthRepository()}
+      />,
+    );
+
+    const chart = await screen.findByRole('group', { name: /net worth by month graph/i });
+    expect(within(chart).getByRole('button', { name: 'Jan-26: $100.00 Actual' })).toBeInTheDocument();
+    expect(within(chart).getByRole('button', { name: 'Feb-26: $2,000.50 Actual' })).toBeInTheDocument();
+  });
+
   it('groups accounts, edits monthly account values, and charts variance from the configured baseline', async () => {
     vi.setSystemTime(new Date(2026, 6, 1, 12));
     const user = userEvent.setup();

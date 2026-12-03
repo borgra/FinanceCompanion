@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   emptyIncomeSourceDraft,
+  salaryIncomeCadence,
   toIncomeSourceDraft,
   type IncomeSource,
   type IncomeSourceDraft,
@@ -73,6 +74,7 @@ export function IncomeSourcesPage({
   );
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [hasPendingPaycheckEdit, setHasPendingPaycheckEdit] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [saveError, setSaveError] = useState<string>();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -107,10 +109,14 @@ export function IncomeSourcesPage({
       ? sources.find((source) => source.id === view.sourceId)
       : undefined;
 
-  const isDirty = view.name !== 'list' && JSON.stringify(draft) !== JSON.stringify(initialDraft);
+  const isDirty = view.name !== 'list'
+    && (hasPendingPaycheckEdit || JSON.stringify(draft) !== JSON.stringify(initialDraft));
+  const canLeaveForm = () => !isSaving && (!isDirty || window.confirm('Discard unsaved changes?'));
 
   const startCreate = () => {
+    if (!canLeaveForm()) return;
     const nextDraft = emptyIncomeSourceDraft();
+    setHasPendingPaycheckEdit(false);
     setDraft(nextDraft);
     setInitialDraft(nextDraft);
     setValidationResult(emptyValidationResult());
@@ -120,6 +126,7 @@ export function IncomeSourcesPage({
 
   const startEdit = (source: IncomeSource) => {
     const nextDraft = toIncomeSourceDraft(source);
+    setHasPendingPaycheckEdit(false);
     setDraft(nextDraft);
     setInitialDraft(nextDraft);
     setValidationResult(emptyValidationResult());
@@ -128,19 +135,18 @@ export function IncomeSourcesPage({
   };
 
   const returnToList = () => {
+    setHasPendingPaycheckEdit(false);
     setView({ name: 'list' });
     window.setTimeout(() => headingRef.current?.focus(), 0);
   };
 
   const cancelForm = () => {
-    if (isDirty && !window.confirm('Discard unsaved changes?')) {
-      return;
-    }
+    if (!canLeaveForm()) return;
     returnToList();
   };
 
-  const saveDraft = async () => {
-    const nextValidationResult = validateIncomeSourceDraft(draft);
+  const saveDraft = async (submittedDraft: IncomeSourceDraft) => {
+    const nextValidationResult = validateIncomeSourceDraft(submittedDraft);
     setValidationResult(nextValidationResult);
     setSaveError(undefined);
 
@@ -150,13 +156,16 @@ export function IncomeSourcesPage({
 
     setIsSaving(true);
     try {
+      const nextDraft = submittedDraft.paySchedule && !submittedDraft.cadence
+        ? { ...submittedDraft, cadence: salaryIncomeCadence }
+        : submittedDraft;
       if (view.name === 'edit') {
-        await repository.updateIncomeSource(view.sourceId, draft);
+        await repository.updateIncomeSource(view.sourceId, nextDraft);
       } else {
-        await repository.createIncomeSource(draft);
+        await repository.createIncomeSource(nextDraft);
       }
       await refreshSources();
-      if (draft.status === 'Active') {
+      if (nextDraft.status === 'Active') {
         setFilter('Active');
       }
       returnToList();
@@ -172,9 +181,7 @@ export function IncomeSourcesPage({
   };
 
   const changeExpandedSource = (source?: IncomeSource) => {
-    if (isDirty && !window.confirm('Discard unsaved changes?')) {
-      return;
-    }
+    if (!canLeaveForm()) return;
 
     if (!source) {
       returnToList();
@@ -182,6 +189,14 @@ export function IncomeSourcesPage({
     }
 
     startEdit(source);
+  };
+
+  const changeFilter = (nextFilter: IncomeSourceFilter) => {
+    if (editingSource && nextFilter !== 'All' && nextFilter !== editingSource.status) {
+      if (!canLeaveForm()) return;
+      returnToList();
+    }
+    setFilter(nextFilter);
   };
 
   if (view.name === 'create') {
@@ -202,6 +217,7 @@ export function IncomeSourcesPage({
         layout={layout}
         onCancel={cancelForm}
         onChange={setDraft}
+        onPendingPaycheckEditChange={setHasPendingPaycheckEdit}
         onSubmit={saveDraft}
       />
     );
@@ -259,7 +275,7 @@ export function IncomeSourcesPage({
               key={nextFilter}
               role="tab"
               type="button"
-              onClick={() => setFilter(nextFilter)}
+              onClick={() => changeFilter(nextFilter)}
             >
               {nextFilter}
             </button>
@@ -292,7 +308,7 @@ export function IncomeSourcesPage({
           <button
             className="secondary-action"
             type="button"
-            onClick={() => setFilter('All')}
+            onClick={() => changeFilter('All')}
           >
             Show all sources
           </button>
@@ -406,6 +422,7 @@ export function IncomeSourcesPage({
                       layout={layout}
                       onCancel={cancelForm}
                       onChange={setDraft}
+                      onPendingPaycheckEditChange={setHasPendingPaycheckEdit}
                       onSubmit={saveDraft}
                     />
                   </section>

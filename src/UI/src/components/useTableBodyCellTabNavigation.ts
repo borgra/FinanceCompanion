@@ -347,6 +347,7 @@ export function useTableBodyCellTabNavigation(options?: TableBodyCellNavigationO
 
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
     if (isInsideControl && !isEditableControl(eventTarget)) return;
+    if (eventTarget instanceof HTMLInputElement && eventTarget.type === 'date') return;
     if (
       isInsideControl
       && isCaretEditing.current

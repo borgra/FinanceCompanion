@@ -1,5 +1,39 @@
 import type { AccountColumn, MonthlyRecord } from './account';
+import { sumMoney } from './accountMinimum';
+import type { IncomeSource } from './incomeSource';
+import { getPaychecks, type Paycheck } from './paySchedule';
 import { type ProjectionMonth, recordMonthCode } from './projectionPeriod';
+
+export type ScheduledIncomeTransaction = Paycheck & {
+  sourceId: string;
+  sourceName: string;
+};
+
+export function scheduledIncomeForMonth(
+  sources: IncomeSource[],
+  monthCode: string,
+  openingDate?: string,
+) {
+  const monthStart = `${monthCode}-01`;
+  const monthEndDate = new Date(`${monthStart}T00:00:00Z`);
+  monthEndDate.setUTCMonth(monthEndDate.getUTCMonth() + 1, 0);
+  const monthEnd = monthEndDate.toISOString().slice(0, 10);
+  const from = openingDate && openingDate > monthStart ? openingDate : monthStart;
+  const transactions: ScheduledIncomeTransaction[] = sources.flatMap((source) =>
+    getPaychecks(source, from, monthEnd).map((paycheck) => ({
+      ...paycheck,
+      sourceId: source.id,
+      sourceName: source.name,
+    })),
+  );
+  transactions.sort((left, right) => left.date.localeCompare(right.date));
+  return { transactions, total: sumMoney(...transactions.map(({ amount }) => amount)) };
+}
+
+export function activeAssignedIncomeSources(sources: IncomeSource[], assignedIds: string[]): IncomeSource[] {
+  const assigned = new Set(assignedIds);
+  return sources.filter((source) => source.status === 'Active' && assigned.has(source.id));
+}
 
 export function isLedgerColumnActive(column: AccountColumn, month: string): boolean {
   return !column.hiddenFromMonth || month < column.hiddenFromMonth;

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BudgetRepository } from '../domain/budgetRepository';
 import { createMockAccountRepository } from '../domain/accountRepository';
 import { type Account, defaultMonthlyRecords } from '../domain/account';
+import type { PaySchedule } from '../domain/incomeSource';
 import type { IncomeSourceRepository } from '../domain/incomeSourceRepository';
 import { AccountPage } from './AccountPage';
 
@@ -12,6 +13,7 @@ const renderPage = (
   initialAccounts?: Account[],
   defaultViewMode: 'aggregate' | 'account' = 'account',
   incomeEndDate?: string,
+  paySchedule?: PaySchedule,
 ) => {
   const repository = createMockAccountRepository({ initialAccounts });
   const mockIncomeRepository: IncomeSourceRepository = {
@@ -21,6 +23,7 @@ const renderPage = (
         name: 'Primary job',
         type: 'Salary',
         cadence: 'Bi-weekly',
+        paySchedule,
         periods: [
           {
             id: 'primary-period',
@@ -109,6 +112,77 @@ const bankAccount = (overrides: Partial<Account> = {}): Account => ({
 describe('AccountPage', () => {
   beforeEach(() => vi.setSystemTime(new Date(2026, 10, 29, 12)));
   afterEach(() => vi.useRealTimers());
+
+  const movedPaycheck: PaySchedule = {
+    startDate: '2026-01-02',
+    overrides: [{ scheduledDate: '2026-01-30', date: '2026-02-02', amount: 1234.56 }],
+  };
+
+  it('posts edited paychecks to their effective months in the assigned checking account', async () => {
+    const user = userEvent.setup();
+    const repository = renderPage([
+      bankAccount({ assignedIncomeSourceIds: ['income-source-primary'], startDate: '2026-01-07' }),
+    ], 'account', undefined, movedPaycheck);
+
+    const january = await screen.findByRole('row', { name: /^Jan-26\b/ });
+    const february = screen.getByRole('row', { name: /^Feb-26\b/ });
+    expect(within(january).getAllByRole('cell')[2]).toHaveTextContent('$3,461.54');
+    expect(within(february).getAllByRole('cell')[2]).toHaveTextContent('$8,157.64');
+
+    await user.click(screen.getByText('Scheduled income transactions'));
+    const transactions = screen.getByRole('table', { name: 'Scheduled income transactions' });
+    expect(within(transactions).getByRole('row', { name: /2026-02-02 Primary job \$1,234\.56/ })).toBeInTheDocument();
+    expect(within(transactions).queryByText('2026-01-30')).not.toBeInTheDocument();
+    expect(within(transactions).queryByText('2026-01-02')).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Additional Income Jan-26'), '10');
+    const save = screen.getByRole('button', { name: /save changes/i });
+    await user.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    const [saved] = await repository.listAccounts();
+    expect(saved.monthlyRecords).toEqual(expect.arrayContaining([
+      expect.objectContaining({ month: 'Jan-26', credit: 3461.54, additionalIncome: 10 }),
+      expect.objectContaining({ month: 'Feb-26', credit: 8157.64 }),
+    ]));
+  });
+
+  it('adds assigned scheduled deposits to savings alongside manual interest', async () => {
+    const savings = bankAccount({
+      type: 'Savings',
+      name: 'Savings',
+      assignedIncomeSourceIds: ['income-source-primary'],
+      startDate: '2026-01-07',
+    });
+    savings.monthlyRecords[0].credit = 25;
+    const repository = renderPage([savings], 'account', undefined, movedPaycheck);
+    const january = await screen.findByRole('row', { name: /^Jan-26\b/ });
+    expect(screen.getByRole('columnheader', { name: 'Scheduled Income' })).toBeInTheDocument();
+    expect(screen.getByText('Total Interest').nextElementSibling).toHaveTextContent('$25.00');
+    expect(screen.getByText('Total Scheduled Income')).toBeInTheDocument();
+    expect(within(january).getByDisplayValue('$25.00')).toBeInTheDocument();
+    expect(within(january).getByText('$3,461.54')).toBeInTheDocument();
+    expect(within(january).getAllByRole('cell').slice(-1)[0]).toHaveTextContent('$4,486.54');
+    expect((await repository.listAccounts())[0].monthlyRecords[0].credit).toBe(25);
+  });
+
+  it('does not carry derived checking credits into savings as manual interest', async () => {
+    const user = userEvent.setup();
+    const checking = bankAccount({
+      assignedIncomeSourceIds: ['income-source-primary'],
+      startDate: '2026-01-07',
+    });
+    checking.monthlyRecords[0].credit = 3461.54;
+    const repository = renderPage([checking], 'account', undefined, movedPaycheck);
+    await user.click(await screen.findByRole('button', { name: 'Edit account' }));
+    await user.selectOptions(screen.getByLabelText('Account Type'), 'Savings');
+    await user.click(screen.getByRole('button', { name: 'Save Account' }));
+    await screen.findByRole('columnheader', { name: 'Interest' });
+
+    const [saved] = await repository.listAccounts();
+    expect(saved.monthlyRecords[0].credit).toBe(0);
+    expect(within(screen.getByRole('row', { name: /^Jan-26\b/ })).getAllByRole('cell').slice(-1)[0])
+      .toHaveTextContent('$4,461.54');
+  });
 
   it('updates an account from the edit modal', async () => {
     const repository = renderPage();

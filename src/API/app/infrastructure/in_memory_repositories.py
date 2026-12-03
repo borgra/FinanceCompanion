@@ -18,6 +18,8 @@ from app.domain.models import (
     IncomeSource,
     MonthlyRecord,
     NetWorth,
+    PayOverride,
+    PaySchedule,
     RetirementPlan,
     SecurityMetadata,
     SecurityPayoutDetails,
@@ -46,6 +48,7 @@ def _income_period_from_dict(data: dict) -> IncomePeriod:
 
 
 def _income_source_from_dict(data: dict) -> IncomeSource:
+    schedule = data.get("paySchedule")
     return IncomeSource(
         id=data["id"],
         name=data["name"],
@@ -55,6 +58,13 @@ def _income_source_from_dict(data: dict) -> IncomeSource:
         status=data["status"],
         created_at=data["createdAt"],
         updated_at=data["updatedAt"],
+        pay_schedule=PaySchedule(
+            start_date=schedule["startDate"],
+            overrides=[
+                PayOverride(scheduled_date=item["scheduledDate"], date=item.get("date"), amount=item.get("amount"))
+                for item in schedule.get("overrides", [])
+            ],
+        ) if schedule is not None else None,
     )
 
 
