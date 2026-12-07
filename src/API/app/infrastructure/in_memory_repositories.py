@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import UTC, datetime
+from threading import Lock
 
 from app.application.dividend_payouts import merge_dividend_payouts, normalize_distribution_metadata
 from app.domain.exceptions import NotFoundError
@@ -460,42 +462,59 @@ class InMemoryRetirementPlanRepository:
 class InMemoryHoldingRepository:
     def __init__(self, store: InMemoryDataStore) -> None:
         self._store = store
+        self._lock = Lock()
 
     def list_for_user(self, user_id: str) -> list[Holding]:
-        return deepcopy(self._store.holdings.get(user_id, []))
+        with self._lock:
+            return deepcopy(self._store.holdings.get(user_id, []))
 
     def create_for_user(self, user_id: str, holding: Holding) -> Holding:
-        holding = deepcopy(holding)
-        holding.security = normalize_security_metadata(holding.security)
-        items = self._store.holdings.setdefault(user_id, [])
-        items.append(holding)
-        return deepcopy(holding)
+        with self._lock:
+            holding = deepcopy(holding)
+            holding.security = normalize_security_metadata(holding.security)
+            items = self._store.holdings.setdefault(user_id, [])
+            items.append(holding)
+            return deepcopy(holding)
 
     def update_for_user(self, user_id: str, holding_id: str, holding: Holding) -> Holding:
-        holding = deepcopy(holding)
-        holding.security = normalize_security_metadata(holding.security)
-        items = self._store.holdings.setdefault(user_id, [])
-        for index, item in enumerate(items):
-            if item.id == holding_id:
-                items[index] = holding
-                return deepcopy(holding)
-        raise NotFoundError("Holding not found.")
+        with self._lock:
+            holding = deepcopy(holding)
+            holding.security = normalize_security_metadata(holding.security)
+            items = self._store.holdings.setdefault(user_id, [])
+            for index, item in enumerate(items):
+                if item.id == holding_id:
+                    items[index] = holding
+                    return deepcopy(holding)
+            raise NotFoundError("Holding not found.")
 
     def update_batch_for_user(self, user_id: str, holdings: list[Holding]) -> list[Holding]:
-        holdings = [
-            replace(holding, security=normalize_security_metadata(holding.security))
-            for holding in holdings
-        ]
-        items = self._store.holdings.setdefault(user_id, [])
-        existing_ids = {item.id for item in items}
-        if any(holding.id not in existing_ids for holding in holdings):
-            raise NotFoundError("Holding not found.")
-        updates = {holding.id: deepcopy(holding) for holding in holdings}
-        next_items = [updates.get(item.id, deepcopy(item)) for item in items]
-        self._store.holdings[user_id] = next_items
-        return deepcopy(holdings)
+        with self._lock:
+            holdings = [
+                replace(holding, security=normalize_security_metadata(holding.security))
+                for holding in holdings
+            ]
+            items = self._store.holdings.setdefault(user_id, [])
+            existing_ids = {item.id for item in items}
+            if any(holding.id not in existing_ids for holding in holdings):
+                raise NotFoundError("Holding not found.")
+            updates = {holding.id: deepcopy(holding) for holding in holdings}
+            next_items = [updates.get(item.id, deepcopy(item)) for item in items]
+            self._store.holdings[user_id] = next_items
+            return deepcopy(holdings)
+
+    def merge_for_user(self, user_id: str, merge: Callable[[list[Holding]], list[Holding]]) -> list[Holding]:
+        with self._lock:
+            holdings = self._store.holdings.get(user_id, [])
+            merged = merge(deepcopy(holdings))
+            by_id = {holding.id: holding for holding in holdings}
+            for holding in merged:
+                by_id[holding.id] = deepcopy(holding)
+            self._store.holdings[user_id] = list(by_id.values())
+            return merged
+
     def delete_for_user(self, user_id: str, holding_id: str) -> None:
-        items = self._store.holdings.setdefault(user_id, [])
-        if not any(item.id == holding_id for item in items):
-            raise NotFoundError("Holding not found.")
-        self._store.holdings[user_id] = [item for item in items if item.id != holding_id]
+        with self._lock:
+            items = self._store.holdings.setdefault(user_id, [])
+            if not any(item.id == holding_id for item in items):
+                raise NotFoundError("Holding not found.")
+            self._store.holdings[user_id] = [item for item in items if item.id != holding_id]

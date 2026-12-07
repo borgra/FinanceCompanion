@@ -2,9 +2,11 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError
-from azure.data.tables import UpdateMode
+from azure.data.tables import TableEntity, TableTransactionError, UpdateMode
 
+from app.application.use_cases.holdings import ImportHoldingsCsv
 from app.domain.models import (
     Account,
     AccountColumn,
@@ -592,3 +594,74 @@ def test_holding_update_clears_persisted_dividend_details(mock_table_client):
     entity = mock_table_client.upsert_entity.call_args[0][0]
     assert json.loads(entity["dividendsJson"]) is None
     assert json.loads(entity["securityDetails"])["price"] is None
+
+
+def test_import_retries_a_mixed_transaction_against_newer_holdings(mock_table_client):
+    def stored_holding(etag, other_quantity):
+        entity = TableEntity({
+            "RowKey": "holding:existing",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "securitySymbol": "VTI",
+            "securityName": "Saved name",
+            "securityExchange": "NYSE",
+            "securityAssetType": "ETF",
+            "securityCurrency": "USD",
+            "accountPositionsJson": json.dumps([{"accountId": "other", "quantity": other_quantity, "costBasis": 45}]),
+        })
+        entity._metadata = {"etag": etag, "timestamp": None}
+        return entity
+
+    conflict = TableTransactionError(message="Holding changed")
+    conflict.status_code = 412
+    mock_table_client.query_entities.side_effect = [[stored_holding("first", 1)], [stored_holding("second", 5)]]
+    mock_table_client.submit_transaction.side_effect = [conflict, None]
+    importer = ImportHoldingsCsv(CosmosHoldingRepository(mock_table_client))
+
+    updated, created = importer.execute("user-123", "chosen", [
+        ("VTI", "Ignored", 120, 4), ("NEW", "New fund", 20, 2),
+    ])
+
+    first, retried = [call.args[0] for call in mock_table_client.submit_transaction.call_args_list]
+    assert [operation[0] for operation in retried] == ["update", "create"]
+    assert first[0][2]["etag"] == "first"
+    assert retried[0][2] == {"mode": UpdateMode.REPLACE, "etag": "second", "match_condition": MatchConditions.IfNotModified}
+    assert first[1][1]["RowKey"] == retried[1][1]["RowKey"] == f"holding:{created.id}"
+    assert updated.security.name == "Saved name"
+    assert updated.account_positions == [HoldingAccountPosition("other", 5, 45), HoldingAccountPosition("chosen", 4)]
+
+
+def test_import_retry_skips_an_already_committed_batch(mock_table_client):
+    stored = {}
+
+    def commit(operations):
+        if len(stored) == 100:
+            # Another request creates the last ticker between import batches.
+            entity = TableEntity(operations[0][1])
+            entity._metadata = {"etag": "concurrent", "timestamp": None}
+            entity["securityName"] = "Concurrently saved name"
+            entity["accountPositionsJson"] = json.dumps([{"accountId": "other", "quantity": 9}])
+            stored[entity["RowKey"]] = entity
+            conflict = TableTransactionError(message="Holding already exists")
+            conflict.status_code = 409
+            raise conflict
+        for _, data, *_ in operations:
+            entity = TableEntity(data)
+            entity._metadata = {"etag": "saved", "timestamp": None}
+            stored[entity["RowKey"]] = entity
+
+    mock_table_client.query_entities.side_effect = lambda *_: list(stored.values())
+    mock_table_client.submit_transaction.side_effect = commit
+    importer = ImportHoldingsCsv(CosmosHoldingRepository(mock_table_client))
+    rows = [(f"TEST{index}", "Imported name", 100, 2) for index in range(101)]
+
+    holdings = importer.execute("user-123", "chosen", rows)
+
+    operations = [call.args[0] for call in mock_table_client.submit_transaction.call_args_list]
+    assert [len(batch) for batch in operations] == [100, 1, 1]
+    assert operations[-1][0][0] == "update"
+    assert operations[-1][0][2]["etag"] == "concurrent"
+    assert len(holdings) == 101
+    assert len(stored) == 101
+    assert holdings[-1].security.name == "Concurrently saved name"
+    assert holdings[-1].account_positions == [HoldingAccountPosition("other", 9), HoldingAccountPosition("chosen", 2)]

@@ -2,8 +2,7 @@ from dataclasses import replace
 import json
 from unittest.mock import MagicMock
 
-from app.application.use_cases.holdings import ImportHoldingDetails
-from app.domain.models import HoldingAccountPosition
+from app.application.use_cases.holdings import ImportHoldingsCsv
 from app.infrastructure.cosmos_repositories import (
     CosmosHoldingRepository,
     _security_metadata_from_dict,
@@ -66,11 +65,9 @@ def test_manual_price_import_clears_researched_price_attribution(tmp_path):
     holding = researched(store)
     repository = InMemoryHoldingRepository(store)
     repository.update_for_user('user-steve', holding.id, holding)
-    updated, unmatched = ImportHoldingDetails(repository).execute('user-steve', [
-        (holding.security.symbol, holding.security.name, 124.0,
-         [HoldingAccountPosition('acc-taxable-brokerage', 1, None)], False, None),
+    updated = ImportHoldingsCsv(repository).execute('user-steve', 'acc-taxable-brokerage', [
+        (holding.security.symbol, holding.security.name, 124.0, 1),
     ])
-    assert unmatched == []
     assert updated[0].security.price == 124.0
     assert updated[0].security.price_as_of is None
     assert updated[0].security.price_basis is None

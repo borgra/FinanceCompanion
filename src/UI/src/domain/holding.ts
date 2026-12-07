@@ -112,18 +112,12 @@ export type SecurityDetailsRefreshResult = {
 export type HoldingImportRow = {
   symbol: string;
   name: string;
-  price: number;
-  accountPositions: HoldingAccountPosition[];
-  /** Omitted for legacy CSVs, null when the current-template cell is explicitly blank. */
-  dividendGrowthRate?: number | null;
+  price: number | null;
+  quantity: number;
 };
 
-export type HoldingImportResult = {
-  holdings: Holding[];
-  unmatchedSymbols: string[];
-};
-
-export type PassiveIncomeImportRow = {
-  symbol: string;
-  payout: SecurityPayoutDetails;
+export type HoldingImport = {
+  accountId: string;
+  accountName: string;
+  rows: HoldingImportRow[];
 };

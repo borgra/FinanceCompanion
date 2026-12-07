@@ -16,6 +16,47 @@ const account: Account = {
   columns: [], monthlyRecords: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
 };
 
+describe('HoldingsPage securities CSV', () => {
+  it('limits CSV actions to a single account and shows imported positions and new securities', async () => {
+    const user = userEvent.setup();
+    const otherAccount = { ...account, id: 'other', name: 'Other brokerage' };
+    const accountRepository = createMockAccountRepository({ initialAccounts: [account, otherAccount] });
+    const holdingRepository = createMockHoldingRepository();
+    const existing = await holdingRepository.createHolding({
+      security: { symbol: 'VTI', name: 'Saved fund name', exchange: 'NYSE', assetType: 'ETF', currency: 'USD', price: 100 },
+      accountPositions: [{ accountId: otherAccount.id, quantity: 10, costBasis: 90 }],
+    });
+    const { container } = render(<HoldingsPage accountRepository={accountRepository} holdingRepository={holdingRepository} />);
+    const filter = await screen.findByRole('combobox', { name: 'Filter holdings by account' });
+    expect(screen.queryByRole('button', { name: /csv/i })).not.toBeInTheDocument();
+    await user.selectOptions(filter, account.id);
+    expect(screen.getByRole('button', { name: 'Download CSV' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Import CSV' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Payments' })).not.toBeInTheDocument();
+
+    const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const header = 'Account Name,Ticker,Name,Price,Quantity';
+    await user.upload(fileInput, new File([`${header}\nOther brokerage,VTI,CSV name,120,2.5`], 'wrong.csv', { type: 'text/csv' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('selected account name');
+    expect(await holdingRepository.listHoldings()).toEqual([existing]);
+
+    await user.upload(fileInput, new File([
+      `${header}\nBrokerage,vti,CSV name,120,2.5\nBrokerage,NEW,New fund,20,3`,
+    ], 'holdings.csv', { type: 'text/csv' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Imported 2 holdings for Brokerage.');
+    expect(screen.getByRole('button', { name: 'View VTI security details' })).toHaveTextContent('Saved fund name');
+    expect(screen.getByLabelText('VTI price')).toHaveValue('$120.00');
+    expect(screen.getByLabelText('VTI quantity for Brokerage')).toHaveValue('2.5');
+    expect(screen.getByLabelText('NEW quantity for Brokerage')).toHaveValue('3');
+    expect(await holdingRepository.listHoldings()).toMatchObject([
+      { id: existing.id, accountPositions: [{ accountId: otherAccount.id, quantity: 10, costBasis: 90 }, { accountId: account.id, quantity: 2.5 }] },
+      { security: { symbol: 'NEW', name: 'New fund' }, accountPositions: [{ accountId: account.id, quantity: 3 }] },
+    ]);
+    await user.selectOptions(filter, '');
+    expect(screen.queryByRole('button', { name: /csv/i })).not.toBeInTheDocument();
+  });
+});
+
 describe('HoldingsPage dividend management', () => {
   it('filters security distributions across years by ex-date while keeping the current holdings snapshot', async () => {
     const user = userEvent.setup();

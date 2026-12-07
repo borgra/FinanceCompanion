@@ -1,9 +1,6 @@
 import type {
   Holding,
   HoldingDraft,
-  HoldingImportResult,
-  HoldingImportRow,
-  PassiveIncomeImportRow,
   SecurityDetailsRefreshResult,
   SecurityMetadata,
 } from '../domain/holding';
@@ -19,9 +16,8 @@ export const createHoldingApiRepository = (client: HttpClient): HoldingRepositor
     client.put<Holding>(`/holdings/${id}`, draft),
   updateHoldingsBatch: (changes) => client.put<Holding[]>('/holdings/batch', {
     holdings: changes.map(({ id, draft }) => ({ id, ...draft })),
-  }),  importHoldingDetails: (rows: HoldingImportRow[]) => client.put<HoldingImportResult>("/holdings/import", { rows }),
-  importManualPayoutDetails: (rows: PassiveIncomeImportRow[]) =>
-    client.put<HoldingImportResult>('/holdings/manual-payouts/import', { rows }),
+  }),
+  importHoldingDetails: (request) => client.put<Holding[]>('/holdings/import', request),
   purgePaymentData: () => client.delete<Holding[]>('/holdings/payouts'),
   removeHoldingPayments: (id) => client.delete<Holding>(`/holdings/${id}/payouts`),
   deleteHolding: (id: string) => client.delete(`/holdings/${id}`),

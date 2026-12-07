@@ -296,11 +296,10 @@ def test_holding_write_paths_reject_pension_accounts():
     ).status_code == 400
     assert client.put(
         "/api/v1/holdings/import",
-        json={"rows": [{
+        json={"accountId": pension["id"], "accountName": "City Pension", "rows": [{
             "symbol": existing["security"]["symbol"],
             "name": existing["security"]["name"],
-            "price": existing["security"]["price"] or 1,
-            "accountPositions": pension_position,
+            "price": existing["security"]["price"] or 1, "quantity": 1,
         }]},
     ).status_code == 400
 
@@ -573,138 +572,104 @@ def test_server_side_entra_settings_are_used_instead_of_request_overrides():
     assert response.status_code == 200
 
 
-def test_holding_import_updates_matching_tickers_and_rejects_invalid_rows():
+def test_holding_import_updates_matches_and_creates_one_new_holding_per_ticker():
     client = build_test_client()
     authenticate(client)
     security = client.get("/api/v1/securities/search?q=vti").json()[0]
+    security["dividendGrowthRate"] = 0.05
     created = client.post("/api/v1/holdings", json={
         "security": security,
-        "accountPositions": [{"accountId": "acc-taxable-brokerage", "quantity": 1, "costBasis": None}],
+        "manageDividends": False,
+        "accountPositions": [{"accountId": "acc-taxable-brokerage", "quantity": 1, "costBasis": 299}],
     })
     assert created.status_code == 201
 
-    response = client.put("/api/v1/holdings/import", json={"rows": [
-        {"symbol": "VTI", "name": "Vanguard Total Market", "price": 325.25, "dividendGrowthRate": 0.0479},
-        {"symbol": "NONE", "name": "Unknown", "price": 12.0},
-    ]})
+    request = {
+        "accountId": "acc-roth-ira",
+        "accountName": "Roth IRA",
+        "rows": [
+            {"symbol": "vti", "name": "Imported name", "price": 325.25, "quantity": 8},
+            {"symbol": "NEW", "name": "New security", "price": 12, "quantity": 2},
+        ],
+    }
+    response = client.put("/api/v1/holdings/import", json=request)
     assert response.status_code == 200
-    assert response.json()["holdings"][0]["security"]["name"] == "Vanguard Total Market"
-    assert response.json()["holdings"][0]["security"]["price"] == 325.25
-    assert response.json()["unmatchedSymbols"] == ["NONE"]
-    assert response.json()["holdings"][0]["security"]["dividendGrowthRate"] == 0.0479
+    matched, added = response.json()
+    assert matched["id"] == created.json()["id"]
+    assert matched["security"]["name"] == security["name"]
+    assert matched["security"]["dividendGrowthRate"] == 0.05
+    assert matched["security"]["price"] == 325.25
+    assert matched["manageDividends"] is False
+    assert matched["accountPositions"] == [
+        {"accountId": "acc-taxable-brokerage", "quantity": 1, "costBasis": 299},
+        {"accountId": "acc-roth-ira", "quantity": 8, "costBasis": None},
+    ]
+    assert added["security"]["name"] == "New security"
+    assert added["security"]["exchange"] == "Unknown"
+    assert added["accountPositions"] == [{"accountId": "acc-roth-ira", "quantity": 2, "costBasis": None}]
 
-    legacy = client.put("/api/v1/holdings/import", json={"rows": [
-        {"symbol": "VTI", "name": "Legacy import", "price": 326.0},
-    ]})
-    assert legacy.status_code == 200
-    assert legacy.json()["holdings"][0]["security"]["dividendGrowthRate"] == 0.0479
-
-    cleared = client.put("/api/v1/holdings/import", json={"rows": [
-        {
-            "symbol": "VTI",
-            "name": "Cleared growth rate",
-            "price": 326.0,
-            "dividendGrowthRate": None,
-        },
-    ]})
-    assert cleared.status_code == 200
-    assert cleared.json()["holdings"][0]["security"]["dividendGrowthRate"] is None
-
-    invalid = client.put("/api/v1/holdings/import", json={"rows": [
-        {"symbol": "VTI", "name": "Vanguard", "price": 1},
-        {"symbol": "vti", "name": "Duplicate", "price": 2},
-    ]})
-    assert invalid.status_code == 400
-
-    invalid_price = client.put("/api/v1/holdings/import", json={"rows": [
-        {"symbol": "VTI", "name": "Vanguard", "price": 0},
-    ]})
-    assert invalid_price.status_code == 422
-
-    below_minimum = client.put("/api/v1/holdings/import", json={"rows": [
-        {"symbol": "VTI", "name": "Vanguard", "price": 1, "dividendGrowthRate": -1.0001},
-    ]})
-    assert below_minimum.status_code == 422
-
-    nonfinite = client.put(
-        "/api/v1/holdings/import",
-        content='{"rows":[{"symbol":"VTI","name":"Vanguard","price":1,"dividendGrowthRate":"Infinity"}]}',
-        headers={"content-type": "application/json"},
-    )
-    assert nonfinite.status_code == 422
+    retried = client.put("/api/v1/holdings/import", json=request)
+    assert retried.status_code == 200
+    assert retried.json() == [matched, added]
+    saved = client.get("/api/v1/holdings").json()
+    assert sum(item["security"]["symbol"] == "NEW" for item in saved) == 1
 
 
-def test_holding_import_updates_only_listed_account_positions():
+def test_holding_import_validates_account_and_all_rows_before_writing():
+    client = build_test_client()
+    authenticate(client)
+    original = client.get("/api/v1/holdings").json()
+    row = {"symbol": "MSFT", "name": "Imported", "price": 123, "quantity": 13}
+    request = {"accountId": "acc-taxable-brokerage", "accountName": "Fidelity Taxable Brokerage", "rows": [row]}
+    url = "/api/v1/holdings/import"
+
+    assert client.put(url, json={**request, "accountName": "Roth IRA"}).status_code == 400
+    assert client.put(url, json={**request, "accountId": "missing"}).status_code == 400
+    assert client.put(url, json={**request, "accountId": "acc-401k", "accountName": "Employer 401k"}).status_code == 400
+    assert client.put(url, json={**request, "rows": [row, {**row, "symbol": "  msft  "}]}).status_code == 400
+
+    for invalid_fields in ({"price": 0}, {"price": "Infinity"}, {"quantity": -1}, {"dividendGrowthRate": 0.05}):
+        invalid = {**row, "symbol": "NEW", **invalid_fields}
+        assert client.put(url, json={**request, "rows": [row, invalid]}).status_code == 422
+    assert client.get("/api/v1/holdings").json() == original
+
+
+def test_holding_import_preserves_cost_basis_and_price_with_blank_price():
     client = build_test_client()
     authenticate(client)
     security = client.get("/api/v1/securities/search?q=vti").json()[0]
+    security["price"] = 315.12
     created = client.post("/api/v1/holdings", json={
         "security": security,
         "accountPositions": [
             {"accountId": "acc-taxable-brokerage", "quantity": 12, "costBasis": None},
-            {"accountId": "acc-401k", "quantity": 2, "costBasis": 200},
+            {"accountId": "acc-roth-ira", "quantity": 2, "costBasis": 200},
         ],
     })
     assert created.status_code == 201
 
-    response = client.put("/api/v1/holdings/import", json={"rows": [{
-        "symbol": security["symbol"],
-        "name": security["name"],
-        "price": security["price"] or 315.12,
-        "accountPositions": [
-            {"accountId": "acc-401k", "quantity": 43, "costBasis": None},
-        ],
-    }]})
+    response = client.put("/api/v1/holdings/import", json={
+        "accountId": "acc-roth-ira",
+        "accountName": "Roth IRA",
+        "rows": [{"symbol": security["symbol"], "name": security["name"], "price": None, "quantity": 0}],
+    })
 
     assert response.status_code == 200
-    assert response.json()["holdings"][0]["accountPositions"] == [
-        {"accountId": "acc-taxable-brokerage", "quantity": 12.0, "costBasis": None},
-        {"accountId": "acc-401k", "quantity": 43.0, "costBasis": 200.0},
+    assert response.json()[0]["security"]["price"] == 315.12
+    assert response.json()[0]["accountPositions"] == [
+        {"accountId": "acc-taxable-brokerage", "quantity": 12, "costBasis": None},
+        {"accountId": "acc-roth-ira", "quantity": 0, "costBasis": 200},
     ]
 
 
-def test_manual_payout_import_merges_overrides_with_source_schedule_for_each_ticker():
+def test_bulk_manual_payout_import_endpoint_is_removed():
     client = build_test_client()
     authenticate(client)
+    response = client.put("/api/v1/holdings/manual-payouts/import", json={
+        "rows": [{"symbol": "JEPQ", "payout": {"exDividendDate": "2026-07-01", "amount": 0.63}}],
+    })
+    assert response.status_code == 404
 
-    response = client.put(
-        "/api/v1/holdings/manual-payouts/import",
-        json={
-            "rows": [
-                {
-                    "symbol": "JEPQ",
-                    "payout": {
-                        "exDividendDate": "2026-07-01",
-                        "paymentDate": "2026-07-06",
-                        "amount": 0.63658,
-                    },
-                },
-                {
-                    "symbol": "JEPQ",
-                    "payout": {
-                        "exDividendDate": "2026-08-01",
-                        "paymentDate": "2026-08-06",
-                        "amount": 0.64,
-                    },
-                },
-                {
-                    "symbol": "MISSING",
-                    "payout": {
-                        "exDividendDate": "2026-08-01",
-                        "amount": 0.1,
-                    },
-                },
-            ]
-        },
-    )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["unmatchedSymbols"] == ["MISSING"]
-    assert [item["amount"] for item in payload["holdings"][0]["security"]["manualPayoutDetails"]] == [0.63658, 0.64]
-    effective = payload["holdings"][0]["security"]["payoutDetails"]
-    assert any(item["mode"] == "manual" for item in effective)
-    assert any(item["mode"] == "source" for item in effective)
 
 def test_purge_holding_payment_data_clears_dividend_details_for_every_user_holding():
     client = build_test_client()

@@ -4423,59 +4423,6 @@ button.security-result:hover {
   }
 }
 
-.csv-action-menu {
-  position: relative;
-}
-
-.csv-action-menu summary {
-  list-style: none;
-  cursor: pointer;
-}
-
-.csv-action-menu summary::-webkit-details-marker {
-  display: none;
-}
-
-.csv-action-menu summary::after {
-  margin-left: 6px;
-  content: '▾';
-}
-
-.csv-action-menu[open] summary::after {
-  content: '▴';
-}
-
-.csv-action-menu-items {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 20;
-  display: grid;
-  min-width: 150px;
-  padding: 4px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  border-radius: var(--md-sys-shape-corner-s);
-  background: var(--md-sys-color-surface-container);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-}
-
-.csv-action-menu-items button {
-  min-height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--md-sys-shape-corner-xs);
-  background: transparent;
-  color: var(--md-sys-color-on-surface);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.csv-action-menu-items button:hover:not(:disabled),
-.csv-action-menu-items button:focus-visible {
-  background: var(--md-sys-color-secondary-container);
-}
-
 /* Retirement Planning */
 .retirement-planner {
   display: grid;

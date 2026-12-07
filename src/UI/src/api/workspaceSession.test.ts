@@ -27,6 +27,28 @@ const workspace = (): Workspace => ({
 });
 
 describe('workspace session', () => {
+  it('imports for one account and reconciles updated and newly created holdings in the workspace', async () => {
+    const existing: Holding = {
+      id: 'existing',
+      security: { symbol: 'VTI', name: 'VTI', exchange: 'NYSE', assetType: 'ETF', currency: 'USD', price: 100 },
+      accountPositions: [{ accountId: 'account', quantity: 1 }], createdAt: '', updatedAt: '',
+    };
+    const updated = { ...existing, accountPositions: [{ accountId: 'account', quantity: 8 }] };
+    const added = { ...updated, id: 'new', security: { ...existing.security, symbol: 'NEW', name: 'New fund' } };
+    const request = {
+      accountId: 'account', accountName: 'Brokerage', rows: [
+        { symbol: 'VTI', name: 'VTI', price: 100, quantity: 8 },
+        { symbol: 'NEW', name: 'New fund', price: 100, quantity: 8 },
+      ],
+    };
+    const client = { put: vi.fn().mockResolvedValue([updated, added]) } as unknown as HttpClient;
+    const { holdingRepository } = createWorkspaceSession({ ...workspace(), holdings: [existing] }, client);
+
+    expect(await holdingRepository.importHoldingDetails!(request)).toEqual([updated, added]);
+    expect(client.put).toHaveBeenCalledExactlyOnceWith('/holdings/import', request);
+    expect(await holdingRepository.listHoldings()).toEqual([updated, added]);
+  });
+
   it('reconciles payment removal for one holding without changing siblings', async () => {
     const first: Holding = {
       id: 'first', manageDividends: false,

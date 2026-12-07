@@ -1,4 +1,5 @@
 from dataclasses import replace
+from uuid import NAMESPACE_URL, uuid5
 
 from app.application.dividend_payouts import merge_dividend_payouts
 from app.domain.exceptions import NotFoundError, ValidationError
@@ -25,6 +26,10 @@ def _security_from_client(incoming: SecurityMetadata, current: SecurityMetadata 
     )
 
 
+def _holding_id_for_symbol(symbol: str) -> str:
+    return f"holding-{uuid5(NAMESPACE_URL, f'finance-companion:holding:{symbol.casefold()}').hex}"
+
+
 class ListHoldings:
     def __init__(self, repository: HoldingRepository) -> None:
         self._repository = repository
@@ -39,32 +44,24 @@ class CreateHolding:
 
     def execute(self, user_id: str, holding: Holding) -> Holding:
         holding = replace(holding, security=_security_from_client(holding.security))
-        existing = next(
-            (
-                item
-                for item in self._repository.list_for_user(user_id)
-                if item.security.symbol.casefold() == holding.security.symbol.casefold()
-            ),
-            None,
-        )
-        if existing is not None:
-            positions_by_account = {
-                position.account_id: position
-                for position in existing.account_positions
-            }
-            merged_positions = list(existing.account_positions)
-            for position in holding.account_positions:
-                if position.account_id not in positions_by_account:
-                    merged_positions.append(position)
 
-            updated = replace(
-                existing,
-                account_positions=merged_positions,
-                updated_at=now_iso(),
+        def merge(holdings: list[Holding]) -> list[Holding]:
+            existing = next(
+                (item for item in holdings if item.security.symbol.casefold() == holding.security.symbol.casefold()),
+                None,
             )
-            return self._repository.update_for_user(user_id, existing.id, updated)
+            if existing is None:
+                return [replace(holding, id=_holding_id_for_symbol(holding.security.symbol))]
 
-        return self._repository.create_for_user(user_id, holding)
+            account_ids = {position.account_id for position in existing.account_positions}
+            missing_positions = [position for position in holding.account_positions if position.account_id not in account_ids]
+            return [replace(
+                existing,
+                account_positions=[*existing.account_positions, *missing_positions],
+                updated_at=now_iso(),
+            )]
+
+        return self._repository.merge_for_user(user_id, merge)[0]
 
 
 class UpdateHolding:
@@ -98,71 +95,71 @@ class UpdateHoldingsBatch:
         ]
         return self._repository.update_batch_for_user(user_id, holdings)
 
-class ImportHoldingDetails:
+class ImportHoldingsCsv:
+    """Apply a single-account securities CSV without replacing holding metadata."""
+
     def __init__(self, repository: HoldingRepository) -> None:
         self._repository = repository
 
-    def execute(self, user_id: str, rows: list[tuple[str, str, float, list[HoldingAccountPosition], bool, float | None]]) -> tuple[list[Holding], list[str]]:
-        holdings_by_symbol = {holding.security.symbol.casefold(): holding for holding in self._repository.list_for_user(user_id)}
-        updated: list[Holding] = []
-        unmatched: list[str] = []
-        timestamp = now_iso()
-        for symbol, name, price, account_positions, has_dividend_growth_rate, dividend_growth_rate in rows:
-            holding = holdings_by_symbol.get(symbol.casefold())
-            if holding is None:
-                unmatched.append(symbol)
-                continue
-            updates_by_account_id = {
-                position.account_id: position for position in account_positions
-            }
-            existing_account_ids = {
-                position.account_id for position in holding.account_positions
-            }
-            merged_positions = [
-                HoldingAccountPosition(
-                    account_id=existing.account_id,
-                    quantity=updates_by_account_id[existing.account_id].quantity,
-                    cost_basis=(
-                        existing.cost_basis
-                        if updates_by_account_id[existing.account_id].cost_basis is None
-                        else updates_by_account_id[existing.account_id].cost_basis
-                    ),
-                )
-                if existing.account_id in updates_by_account_id
-                else existing
-                for existing in holding.account_positions
-            ]
-            merged_positions.extend(
-                position
-                for position in account_positions
-                if position.account_id not in existing_account_ids
-            )
-            if is_cash_security(holding.security):
-                if holding.account_positions == merged_positions:
-                    updated.append(holding)
+    def execute(
+        self,
+        user_id: str,
+        account_id: str,
+        rows: list[tuple[str, str, float | None, float]],
+    ) -> list[Holding]:
+        def merge(holdings: list[Holding]) -> list[Holding]:
+            requested_symbols = {row[0].casefold() for row in rows}
+            by_symbol: dict[str, Holding] = {}
+            for holding in holdings:
+                ticker = holding.security.symbol.casefold()
+                if ticker not in requested_symbols:
                     continue
-                updated.append(self._repository.update_for_user(
-                    user_id,
-                    holding.id,
-                    replace(holding, account_positions=merged_positions),
-                ))
-                continue
-            if (
-                holding.security.name == name
-                and holding.security.price == price
-                and holding.account_positions == merged_positions
-                and (not has_dividend_growth_rate or holding.security.dividend_growth_rate == dividend_growth_rate)
-            ):
-                updated.append(holding)
-                continue
-            refreshed = replace(
-                holding,
-                security=replace(holding.security, name=name, price=price, dividend_growth_rate=dividend_growth_rate if has_dividend_growth_rate else holding.security.dividend_growth_rate, details_updated_at=timestamp, details_status="manual", price_as_of=None, price_source_url=None, price_basis=None),
-                account_positions=merged_positions,
-                updated_at=timestamp,
-            )
-            updated.append(self._repository.update_for_user(user_id, holding.id, refreshed))
-        return updated, unmatched
+                if ticker in by_symbol:
+                    raise ValidationError(f"Multiple saved holdings match ticker {holding.security.symbol}.")
+                by_symbol[ticker] = holding
+
+            timestamp = now_iso()
+            imported: list[Holding] = []
+            for symbol, name, price, quantity in rows:
+                current = by_symbol.get(symbol.casefold())
+                new_position = HoldingAccountPosition(account_id=account_id, quantity=quantity)
+                if current is None:
+                    cash = symbol == "CASH"
+                    security = _security_from_client(SecurityMetadata(
+                        symbol=symbol,
+                        name=name,
+                        exchange="Cash" if cash else "Unknown",
+                        asset_type="Cash" if cash else "Unknown",
+                        currency="USD",
+                        price=price,
+                    ))
+                    imported.append(Holding(
+                        id=_holding_id_for_symbol(symbol),
+                        security=security,
+                        account_positions=[new_position],
+                        created_at=timestamp,
+                        updated_at=timestamp,
+                    ))
+                    continue
+
+                positions = [
+                    replace(position, quantity=quantity) if position.account_id == account_id else position
+                    for position in current.account_positions
+                ]
+                if not any(position.account_id == account_id for position in positions):
+                    positions.append(new_position)
+
+                security = current.security
+                if price is not None and not is_cash_security(security):
+                    security = _security_from_client(replace(security, price=price), security)
+                if security == current.security and positions == current.account_positions:
+                    imported.append(current)
+                else:
+                    imported.append(replace(current, security=security, account_positions=positions, updated_at=timestamp))
+            return imported
+
+        return self._repository.merge_for_user(user_id, merge)
+
 
 class DeleteHolding:
     def __init__(self, repository: HoldingRepository) -> None:
@@ -209,40 +206,6 @@ class UpdateManualPayoutDetails:
             updated_at=timestamp,
         )
         return self._repository.update_for_user(user_id, holding_id, updated)
-
-class ImportManualPayoutDetails:
-    def __init__(self, repository: HoldingRepository) -> None:
-        self._repository = repository
-
-    def execute(self, user_id: str, payouts_by_symbol: dict[str, list[SecurityPayoutDetails]]) -> tuple[list[Holding], list[str]]:
-        holdings_by_symbol = {holding.security.symbol.casefold(): holding for holding in self._repository.list_for_user(user_id)}
-        for symbol in payouts_by_symbol:
-            holding = holdings_by_symbol.get(symbol.casefold())
-            if holding is not None and is_cash_security(holding.security):
-                raise ValidationError("Cash holdings do not support payment data.")
-        timestamp = now_iso()
-        updated: list[Holding] = []
-        unmatched: list[str] = []
-        for symbol, payouts in payouts_by_symbol.items():
-            holding = holdings_by_symbol.get(symbol.casefold())
-            if holding is None:
-                unmatched.append(symbol.upper())
-                continue
-            manual_payouts = [replace(payout, mode="manual") for payout in payouts]
-            refreshed = replace(
-                holding,
-                security=replace(
-                    holding.security,
-                    payout_details=merge_dividend_payouts(
-                        holding.security.source_payout_details,
-                        manual_payouts,
-                    ),
-                    manual_payout_details=manual_payouts,
-                ),
-                updated_at=timestamp,
-            )
-            updated.append(self._repository.update_for_user(user_id, holding.id, refreshed))
-        return updated, unmatched
 
 def _clear_holding_payment_data(holding: Holding, timestamp: str, *, preserve_growth_rate: bool) -> Holding:
     return replace(

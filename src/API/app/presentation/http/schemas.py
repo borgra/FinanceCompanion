@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     FiniteFloat,
     SerializerFunctionWrapHandler,
+    StringConstraints,
     ValidatorFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -496,31 +497,23 @@ class HoldingBatchItemRequest(HoldingCreateRequest):
 class HoldingBatchRequest(CamelModel):
     holdings: list[HoldingBatchItemRequest] = Field(max_length=100)
 
+
 class HoldingImportRow(CamelModel):
-    symbol: str = Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9.-]+$")
-    name: str = Field(min_length=1, max_length=200)
-    price: float = Field(gt=0, le=1_000_000)
-    account_positions: list[HoldingAccountPositionPayload] = Field(default_factory=list, serialization_alias="accountPositions")
-    dividend_growth_rate: FiniteFloat | None = Field(default=None, ge=-1, serialization_alias="dividendGrowthRate")
+    model_config = ConfigDict(extra="forbid")
 
-
+    symbol: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,23}$")]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=250)]
+    price: FiniteFloat | None = Field(gt=0, le=1_000_000)
+    quantity: FiniteFloat = Field(ge=0, le=1_000_000_000)
 
 
 class HoldingImportRequest(CamelModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(min_length=1, serialization_alias="accountId")
+    account_name: str = Field(serialization_alias="accountName")
     rows: list[HoldingImportRow] = Field(min_length=1, max_length=500)
 
-
-class HoldingImportResponse(CamelModel):
-    holdings: list[HoldingPayload]
-    unmatched_symbols: list[str] = Field(default_factory=list, serialization_alias="unmatchedSymbols")
-
-class ManualPayoutImportRow(CamelModel):
-    symbol: str = Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9.-]+$")
-    payout: SecurityPayoutDetailsPayload
-
-
-class ManualPayoutImportRequest(CamelModel):
-    rows: list[ManualPayoutImportRow] = Field(min_length=1, max_length=500)
 
 class SecurityDetailsRefreshResultPayload(CamelModel):
     holdings: list[HoldingPayload]
