@@ -24,8 +24,7 @@ from app.application.use_cases.income_sources import (
 from app.application.use_cases.holdings import (
     CreateHolding,
     DeleteHolding,
-    ImportHoldingDetails,
-    ImportManualPayoutDetails,
+    ImportHoldingsCsv,
     PurgeHoldingPaymentData,
     RemoveHoldingPaymentData,
     ListHoldings,
@@ -89,8 +88,7 @@ class Container:
     create_holding: CreateHolding
     update_holding: UpdateHolding
     update_holdings_batch: UpdateHoldingsBatch
-    import_holding_details: ImportHoldingDetails
-    import_manual_payout_details: ImportManualPayoutDetails
+    import_holdings_csv: ImportHoldingsCsv
     purge_holding_payment_data: PurgeHoldingPaymentData
     remove_holding_payment_data: RemoveHoldingPaymentData
     delete_holding: DeleteHolding
@@ -228,8 +226,7 @@ def build_container(
         create_holding=CreateHolding(holdings),
         update_holding=UpdateHolding(holdings),
         update_holdings_batch=UpdateHoldingsBatch(holdings),
-        import_holding_details=ImportHoldingDetails(holdings),
-        import_manual_payout_details=ImportManualPayoutDetails(holdings),
+        import_holdings_csv=ImportHoldingsCsv(holdings),
         purge_holding_payment_data=PurgeHoldingPaymentData(holdings),
         remove_holding_payment_data=RemoveHoldingPaymentData(holdings),
         delete_holding=DeleteHolding(holdings),

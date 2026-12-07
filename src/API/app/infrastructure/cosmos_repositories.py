@@ -4,15 +4,17 @@ import json
 import base64
 import gzip
 import io
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.data.tables import TableClient, UpdateMode
 
 from app.application.dividend_payouts import merge_dividend_payouts, normalize_distribution_metadata
-from app.domain.exceptions import NotFoundError, ValidationError as DomainValidationError
+from app.domain.exceptions import HoldingConflictError, NotFoundError, ValidationError as DomainValidationError
 from app.domain.models import (
     Account,
     AccountColumn,
@@ -964,6 +966,52 @@ class CosmosHoldingRepository:
                 raise DomainValidationError("Holding batch exceeds the distribution storage transaction limit.")
             self._client.submit_transaction([("upsert", entity, {"mode": UpdateMode.REPLACE}) for entity in entities])
         return deepcopy(holdings)
+
+    def merge_for_user(self, user_id: str, merge: Callable[[list[Holding]], list[Holding]]) -> list[Holding]:
+        for _ in range(3):
+            original: dict[str, Holding] = {}
+            etags: dict[str, str] = {}
+            for entity in self._client.query_entities(f"PartitionKey eq '{user_id}'"):
+                if entity["RowKey"].startswith("holding:"):
+                    holding = _holding_from_entity(entity)
+                    original[holding.id] = holding
+                    etags[holding.id] = entity.metadata["etag"]
+
+            merged = merge(list(original.values()))
+            batches: list[list[tuple]] = []
+            operations: list[tuple] = []
+            batch_bytes = 0
+            for holding in merged:
+                if holding == original.get(holding.id):
+                    continue
+                entity = _holding_to_entity(user_id, holding)
+                size = len(json.dumps(entity).encode("utf-8"))
+                if operations and (len(operations) == 100 or batch_bytes + size > 3_500_000):
+                    batches.append(operations)
+                    operations = []
+                    batch_bytes = 0
+                if holding.id in etags:
+                    operations.append(("update", entity, {
+                        "mode": UpdateMode.REPLACE,
+                        "etag": etags[holding.id],
+                        "match_condition": MatchConditions.IfNotModified,
+                    }))
+                else:
+                    operations.append(("create", entity))
+                batch_bytes += size
+            if operations:
+                batches.append(operations)
+
+            try:
+                for batch in batches:
+                    self._client.submit_transaction(batch)
+            except HttpResponseError as exc:
+                if exc.status_code not in (404, 409, 412):
+                    raise
+                continue
+            return merged
+        raise HoldingConflictError("Holdings changed during the save. Try again.")
+
     def delete_for_user(self, user_id: str, holding_id: str) -> None:
         try:
             self._client.delete_entity(user_id, f"holding:{holding_id}")

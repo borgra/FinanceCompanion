@@ -147,11 +147,11 @@ def test_disabled_setting_created_explicitly_survives_other_holding_mutations():
     refreshed = client.post(f"{holding_url}/security-details/refresh")
     assert refreshed.status_code == 200
     assert refreshed.json()["manageDividends"] is False
-    imported = client.put("/api/v1/holdings/import", json={"rows": [{
-        "symbol": security["symbol"], "name": "Imported name", "price": 200,
+    imported = client.put("/api/v1/holdings/import", json={"accountId": "acc-taxable-brokerage", "accountName": "Fidelity Taxable Brokerage", "rows": [{
+        "symbol": security["symbol"], "name": "Imported name", "price": 200, "quantity": 1,
     }]})
     assert imported.status_code == 200
-    assert imported.json()["holdings"][0]["manageDividends"] is False
+    assert imported.json()[0]["manageDividends"] is False
     manual = client.put(f"{holding_url}/manual-payouts", json={"manualPayoutDetails": []})
     assert manual.status_code == 200
     assert manual.json()["manageDividends"] is False

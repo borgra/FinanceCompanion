@@ -236,16 +236,7 @@ export function createWorkspaceSession(
     createHolding: async (draft) => reconcileHolding(await holdingApi.createHolding(draft)),
     updateHolding: async (id, draft) => reconcileHolding(await holdingApi.updateHolding(id, draft)),
     updateHoldingsBatch: async (changes) => reconcileHoldings(await holdingApi.updateHoldingsBatch(changes)),
-    importHoldingDetails: async (rows) => {
-      const result = await holdingApi.importHoldingDetails!(rows);
-      reconcileHoldings(result.holdings);
-      return clone(result);
-    },
-    importManualPayoutDetails: async (rows) => {
-      const result = await holdingApi.importManualPayoutDetails!(rows);
-      reconcileHoldings(result.holdings);
-      return clone(result);
-    },
+    importHoldingDetails: async (request) => reconcileHoldings(await holdingApi.importHoldingDetails!(request)),
     purgePaymentData: async () => {
       const holdings = await holdingApi.purgePaymentData!();
       state.holdings = clone(holdings);

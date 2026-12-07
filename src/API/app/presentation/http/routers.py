@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.domain.dividend_research import DividendResearchProviderError, DividendResearchValidationError
-from app.domain.exceptions import AuthenticationError, DomainError, NotFoundError, ResearchRateLimitError, ResearchControlUnavailableError, ResearchConflictError
+from app.domain.exceptions import AuthenticationError, DomainError, HoldingConflictError, NotFoundError, ResearchRateLimitError, ResearchControlUnavailableError, ResearchConflictError
 from app.domain.exceptions import ValidationError as DomainValidationError
 from app.infrastructure.alpha_vantage_security_details import SecurityDetailsUnavailableError
 from app.infrastructure.alpha_vantage_security_search import SecuritySearchUnavailableError
@@ -20,7 +20,6 @@ from app.presentation.http.mappers import (
     to_budget_category_payload,
     to_budget_sub_category_payload,
     to_holding,
-    to_holding_account_position,
     to_holding_payload,
     to_income_source,
     to_income_source_payload,
@@ -45,9 +44,7 @@ from app.presentation.http.schemas import (
     HoldingCreateRequest,
     HoldingBatchRequest,
     HoldingImportRequest,
-    HoldingImportResponse,
     HoldingManualPayoutsRequest,
-    ManualPayoutImportRequest,
     MonthlyAccountValuesPutRequest,
     NetWorthPayload,
     NetWorthConfigurationPutRequest,
@@ -69,7 +66,7 @@ router = APIRouter()
 
 
 def _domain_error_to_http(exc: DomainError) -> HTTPException:
-    if isinstance(exc, ResearchConflictError):
+    if isinstance(exc, (HoldingConflictError, ResearchConflictError)):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     if isinstance(exc, ResearchRateLimitError):
         return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc), headers={"Retry-After": str(exc.retry_after)})
@@ -500,41 +497,37 @@ def create_holding(request: HoldingCreateRequest, user=Depends(require_session_u
 
     timestamp = now_iso()
     holding = to_holding(
-        holding_id=f"holding-{uuid.uuid4().hex[:8]}",
+        holding_id="",
         payload=request,
         created_at=timestamp,
         updated_at=timestamp,
     )
-    return to_holding_payload(container.create_holding.execute(user.user_id, holding))
+    try:
+        return to_holding_payload(container.create_holding.execute(user.user_id, holding))
+    except DomainError as exc:
+        raise _domain_error_to_http(exc) from exc
 
 
-@router.put("/holdings/import", response_model=HoldingImportResponse)
-def import_holding_details(request: HoldingImportRequest, user=Depends(require_session_user), container=Depends(get_container)) -> HoldingImportResponse:
+@router.put("/holdings/import", response_model=list[HoldingPayload])
+def import_holding_details(request: HoldingImportRequest, user=Depends(require_session_user), container=Depends(get_container)) -> list[HoldingPayload]:
     symbols = [row.symbol.casefold() for row in request.rows]
     if len(symbols) != len(set(symbols)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Each ticker may appear only once.")
-    account_ids = _holdings_eligible_account_ids(container, user.user_id)
-    for row in request.rows:
-        imported_account_ids = [position.account_id for position in row.account_positions]
-        if len(imported_account_ids) != len(set(imported_account_ids)):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Each account may appear only once per ticker.")
-        if any(position.account_id not in account_ids for position in row.account_positions):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Imported account was not found.")
-    updated, unmatched = container.import_holding_details.execute(
-        user.user_id,
-        [
-            (
-                row.symbol.strip().upper(),
-                row.name.strip(),
-                row.price,
-                [to_holding_account_position(position) for position in row.account_positions],
-                "dividend_growth_rate" in row.model_fields_set,
-                row.dividend_growth_rate,
-            )
-            for row in request.rows
-        ],
-    )
-    return HoldingImportResponse(holdings=[to_holding_payload(item) for item in updated], unmatched_symbols=unmatched)
+    account = next((item for item in container.list_accounts.execute(user.user_id) if item.id == request.account_id), None)
+    if account is None or account.type != "Investment" or account.investment_account_type == "Pension" or not account.manage_holdings:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected account is not eligible for holdings.")
+    if account.name != request.account_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Account name does not match the selected account.")
+    try:
+        updated = container.import_holdings_csv.execute(
+            user.user_id,
+            request.account_id,
+            [(row.symbol.upper(), row.name, row.price, row.quantity) for row in request.rows],
+        )
+    except DomainError as exc:
+        raise _domain_error_to_http(exc) from exc
+    return [to_holding_payload(item) for item in updated]
+
 
 @router.post("/holdings/security-details/refresh", response_model=SecurityDetailsRefreshResultPayload)
 def refresh_held_security_details(
@@ -592,25 +585,6 @@ def purge_holding_payment_data(user=Depends(require_session_user), container=Dep
         to_holding_payload(item)
         for item in container.purge_holding_payment_data.execute(user.user_id)
     ]
-
-@router.put("/holdings/manual-payouts/import", response_model=HoldingImportResponse)
-def import_manual_payouts(
-    request: ManualPayoutImportRequest,
-    user=Depends(require_session_user),
-    container=Depends(get_container),
-) -> HoldingImportResponse:
-    payouts_by_symbol = {}
-    for row in request.rows:
-        symbol = row.symbol.strip().upper()
-        payouts_by_symbol.setdefault(symbol, []).append(to_security_payout_details(row.payout))
-    try:
-        updated, unmatched = container.import_manual_payout_details.execute(user.user_id, payouts_by_symbol)
-        return HoldingImportResponse(
-            holdings=[to_holding_payload(item) for item in updated],
-            unmatched_symbols=unmatched,
-        )
-    except DomainError as exc:
-        raise _domain_error_to_http(exc) from exc
 
 @router.delete("/holdings/{holding_id}/payouts", response_model=HoldingPayload)
 def remove_holding_payment_data(

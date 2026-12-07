@@ -78,18 +78,18 @@ def test_cash_is_canonical_across_create_update_batch_and_import_and_rejects_pay
     }]})
     assert batched.status_code == 200
     assert batched.json()[0]["security"]["name"] == "Cash"
-    imported = client.put("/api/v1/holdings/import", json={"rows": [{
+    imported = client.put("/api/v1/holdings/import", json={"accountId": "acc-taxable-brokerage", "accountName": "Fidelity Taxable Brokerage", "rows": [{
         "symbol": "CASH", "name": "Imported wrong", "price": 22,
-        "accountPositions": [{"accountId": "acc-taxable-brokerage", "quantity": 5}],
+        "quantity": 5,
     }]})
     assert imported.status_code == 200
-    assert imported.json()["holdings"][0]["security"]["price"] == 1
-    assert imported.json()["holdings"][0]["security"]["name"] == "Cash"
+    assert imported.json()[0]["security"]["price"] == 1
+    assert imported.json()[0]["security"]["name"] == "Cash"
 
     payment = client.put(f"/api/v1/holdings/{cash['id']}/manual-payouts", json={"manualPayoutDetails": []})
     assert payment.status_code == 400
     payment_import = client.put("/api/v1/holdings/manual-payouts/import", json={"rows": [{
         "symbol": "CASH", "payout": {"exDividendDate": "2026-01-01", "amount": 1},
     }]})
-    assert payment_import.status_code == 400
+    assert payment_import.status_code in {404, 405}
 

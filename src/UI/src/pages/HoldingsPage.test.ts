@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Account } from '../domain/account';
 import { createMockHoldingRepository } from '../domain/holdingRepository';
-import { createHoldingImportTemplate, isHoldingsEligibleAccount, parseHoldingImport, parsePassiveIncomeImport } from './HoldingsPage';
+import { createHoldingImportTemplate, parseHoldingImport } from '../domain/holdingCsv';
+import { isHoldingsEligibleAccount } from './HoldingsPage';
 import { normalizePayoutAmount } from './PassiveIncomePage';
 
 const investmentAccounts: Account[] = [
@@ -20,12 +21,6 @@ const investmentAccounts: Account[] = [
 ];
 
 const pensionAccount: Account = { ...investmentAccounts[0], id: 'acc-pension', name: 'City Pension', investmentAccountType: 'Pension', manageHoldings: true };
-
-const accountsWithUnmanagedHolding = [
-  pensionAccount,
-  ...investmentAccounts,
-  { ...investmentAccounts[0], id: 'acc-unmanaged', name: 'Unmanaged brokerage', manageHoldings: false },
-];
 
 const holdings = [
   {
@@ -51,99 +46,57 @@ const holdings = [
   },
 ];
 
-describe('createHoldingImportTemplate', () => {
-  it('prepopulates every account column with the current holding quantities', () => {
-    expect(createHoldingImportTemplate(accountsWithUnmanagedHolding, holdings)).toBe(
-      'Ticker,Name,Price,Dividend Growth Rate (%),Account: Etrade (acc-etrade),Account: Audrey 401k (acc-401k)\r\n' +
-      'MSFT,Microsoft Corporation,510.25,4.79,50,75\r\n' +
-      'VTI,Vanguard Total Market,325.25,,0,2.5\r\n',
-    );
+describe('securities CSV', () => {
+  const header = 'Account Name,Ticker,Name,Price,Quantity';
+
+  it('exports only securities held in the selected account', () => {
+    const csv = createHoldingImportTemplate(investmentAccounts[0], holdings);
+    expect(csv).toBe(`${header}\r\nEtrade,MSFT,Microsoft Corporation,510.25,50\r\n`);
+    expect(parseHoldingImport(csv, investmentAccounts[0])).toEqual([
+      { symbol: 'MSFT', name: 'Microsoft Corporation', price: 510.25, quantity: 50 },
+    ]);
   });
 
-  it('creates a valid header-only template when there are no holdings', () => {
-    expect(createHoldingImportTemplate(accountsWithUnmanagedHolding, [])).toBe(
-      'Ticker,Name,Price,Dividend Growth Rate (%),Account: Etrade (acc-etrade),Account: Audrey 401k (acc-401k)\r\n',
-    );
+  it('creates a header-only template when the selected account has no positions', () => {
+    expect(createHoldingImportTemplate(investmentAccounts[0], [holdings[1]])).toBe(`${header}\r\n`);
+  });
+
+  it('round-trips commas, quotes, line breaks, and an unknown price', () => {
+    const account = { ...investmentAccounts[0], name: 'Brokerage, "joint"' };
+    const holding = { ...holdings[0], security: { ...holdings[0].security, name: 'A "quoted",\nfund', price: undefined } };
+    const csv = createHoldingImportTemplate(account, [holding]);
+    expect(csv).toContain('"Brokerage, ""joint""",MSFT,"A ""quoted"",\nfund",,50');
+    expect(parseHoldingImport(`\uFEFF${csv}`, account)).toEqual([
+      { symbol: 'MSFT', name: holding.security.name, price: null, quantity: 50 },
+    ]);
+  });
+
+  it('normalizes ticker case and accepts a zero quantity', () => {
+    expect(parseHoldingImport(`${header}\nEtrade,msft,Microsoft,510.25,0`, investmentAccounts[0])).toEqual([
+      { symbol: 'MSFT', name: 'Microsoft', price: 510.25, quantity: 0 },
+    ]);
+  });
+
+  it.each([
+    [`${header}\nAudrey 401k,VTI,Vanguard,325.25,43`, 'selected account name'],
+    [`${header},Dividend Growth Rate (%)\nEtrade,VTI,Vanguard,325.25,43,1`, 'CSV columns'],
+    [`${header}\nEtrade,VTI,Vanguard,325.25,-1`, 'invalid quantity'],
+    [`${header}\nEtrade,VTI,Vanguard,325.25,`, 'invalid quantity'],
+    [`${header}\nEtrade,VTI,Vanguard,0,43`, 'invalid price'],
+    [`${header}\nEtrade,VTI,Vanguard,325.25,43\nEtrade,vti,Vanguard,325.25,4`, 'appears more than once'],
+    [`${header}\nEtrade,VTI,"Unclosed,325.25,43`, 'invalid quoting'],
+    [header, '1 to 500 data rows'],
+  ])('rejects malformed or mismatched input with %s', (csv, error) => {
+    expect(() => parseHoldingImport(csv, investmentAccounts[0])).toThrow(error);
   });
 });
 
 describe('holdings account eligibility', () => {
   it('excludes pensions even when legacy data says holdings are manageable', () => {
     expect(isHoldingsEligibleAccount(pensionAccount)).toBe(false);
-    expect(() => parseHoldingImport(
-      'Ticker,Name,Price,Account: City Pension (acc-pension)\nVTI,Vanguard Total Market,325.25,43',
-      accountsWithUnmanagedHolding,
-    )).toThrow('configured investment account');
-  });
-});
-describe('parseHoldingImport', () => {
-  it('accepts a subset of account columns and maps only those positions', () => {
-    const rows = parseHoldingImport(
-      'Ticker,Name,Price,Account: Audrey 401k (acc-401k)\nVTI,Vanguard Total Market,325.25,43',
-      investmentAccounts,
-    );
-
-    expect(rows).toEqual([
-      {
-        symbol: 'VTI',
-        name: 'Vanguard Total Market',
-        price: 325.25,
-        accountPositions: [{ accountId: 'acc-401k', quantity: 43, costBasis: null }],
-      },
-    ]);
   });
 });
 
-
-  it('converts percent DGR values, preserves a present blank as null, and keeps the account offset', () => {
-    const rows = parseHoldingImport(
-      'Ticker,Name,Price,Dividend Growth Rate (%),Account: Audrey 401k (acc-401k)\n' +
-      'VTI,Vanguard Total Market,325.25,4.79,43\n' +
-      'MSFT,Microsoft,510.25,,12',
-      investmentAccounts,
-    );
-
-    expect(rows).toEqual([
-      {
-        symbol: 'VTI',
-        name: 'Vanguard Total Market',
-        price: 325.25,
-        dividendGrowthRate: 0.0479,
-        accountPositions: [{ accountId: 'acc-401k', quantity: 43, costBasis: null }],
-      },
-      {
-        symbol: 'MSFT',
-        name: 'Microsoft',
-        price: 510.25,
-        dividendGrowthRate: null,
-        accountPositions: [{ accountId: 'acc-401k', quantity: 12, costBasis: null }],
-      },
-    ]);
-  });
-
-  it('still requires an account column when the DGR header is present', () => {
-    expect(() => parseHoldingImport(
-      'Ticker,Name,Price,Dividend Growth Rate (%)\nVTI,Vanguard Total Market,325.25,4.79',
-      investmentAccounts,
-    )).toThrow('at least one Account column');
-  });
-
-describe('parsePassiveIncomeImport', () => {
-  it('parses one payment per CSV row and groups multiple payments for a ticker', () => {
-    expect(parsePassiveIncomeImport(
-      'Ticker,Ex Dividend Date,Payment Date,Amount\nVTI,2026-06-28,2026-07-02,0.45\nVTI,2026-09-28,2026-10-02,0.47',
-    )).toEqual([
-      { symbol: 'VTI', payout: { exDividendDate: '2026-06-28', paymentDate: '2026-07-02', amount: 0.45, source: 'user', mode: 'manual' } },
-      { symbol: 'VTI', payout: { exDividendDate: '2026-09-28', paymentDate: '2026-10-02', amount: 0.47, source: 'user', mode: 'manual' } },
-    ]);
-  });
-
-  it('rejects duplicate ticker payments on the same date', () => {
-    expect(() => parsePassiveIncomeImport(
-      'Ticker,Ex Dividend Date,Payment Date,Amount\nVTI,2026-06-28,2026-07-02,0.45\nVTI,2026-06-28,2026-07-02,0.45',
-    )).toThrow('Ticker VTI has more than one payment on 2026-07-02.');
-  });
-});
 describe('corporate action normalization', () => {
   it('normalizes a payout before a forward split to the current share basis', () => {
     expect(normalizePayoutAmount(

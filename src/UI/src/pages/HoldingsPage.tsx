@@ -10,7 +10,8 @@ import {
 } from '../components/FinanceTable';
 import type { Account } from '../domain/account';
 import type { AccountRepository } from '../domain/accountRepository';
-import type { CorporateAction, Holding, HoldingImportRow, PassiveIncomeImportRow, SecurityMetadata } from '../domain/holding';
+import type { CorporateAction, Holding, SecurityMetadata } from '../domain/holding';
+import { createHoldingImportTemplate, parseHoldingImport } from '../domain/holdingCsv';
 import type { HoldingRepository } from '../domain/holdingRepository';
 import type { ProjectionPeriod } from '../domain/projectionPeriod';
 
@@ -46,9 +47,6 @@ const isCashSecurity = (security: SecurityMetadata) => security.assetType === 'C
 const refreshThrottleMs = 3000;
 const refreshAllMaximumAgeMs = 48 * 60 * 60 * 1000;
 const HOLDINGS_IMPORT_MAX_BYTES = 1024 * 1024;
-const HOLDINGS_IMPORT_MAX_ROWS = 500;
-const PAYMENT_IMPORT_MAX_BYTES = 1024 * 1024;
-const PAYMENT_IMPORT_MAX_ROWS = 500;
 
 const wait = (milliseconds: number) =>
   new Promise((resolve) => {
@@ -82,94 +80,6 @@ export const isHoldingsEligibleAccount = (account: Account) =>
   account.manageHoldings === true &&
   account.investmentAccountType !== 'Pension';
 
-const importAccountHeader = (account: Account) => `Account: ${account.name} (${account.id})`;
-const dividendGrowthRateImportHeader = 'Dividend Growth Rate (%)';
-
-const isIsoDate = (value: string) => {
-  const date = new Date(`${value}T00:00:00Z`);
-  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
-};
-
-export const createHoldingImportTemplate = (accounts: Account[], holdings: Holding[]) => {
-  const managedAccounts = accounts.filter(isHoldingsEligibleAccount);
-
-  return [
-    ['Ticker', 'Name', 'Price', dividendGrowthRateImportHeader, ...managedAccounts.map(importAccountHeader)].join(','),
-    ...holdings.map((holding) => {
-      const quantitiesByAccountId = new Map(
-        holding.accountPositions.map((position) => [position.accountId, position.quantity]),
-      );
-      return [
-        holding.security.symbol,
-        holding.security.name,
-        holding.security.price ?? '',
-        holding.security.dividendGrowthRate == null ? '' : holding.security.dividendGrowthRate * 100,
-        ...managedAccounts.map((account) => quantitiesByAccountId.get(account.id) ?? 0),
-      ].join(',');
-    }),
-    '',
-  ].join('\r\n');
-};
-export const parseHoldingImport = (csv: string, investmentAccounts: Account[]): HoldingImportRow[] => {
-  const lines = csv.replace(/^\uFEFF/, '').split(/\r?\n/).filter((line) => line.trim());
-  if (lines.length < 2 || lines.length > HOLDINGS_IMPORT_MAX_ROWS + 1) throw new Error('The file must contain 1 to 500 data rows.');
-  const headers = lines[0].split(',').map((header) => header.trim());
-  const requiredHeaders = ['Ticker', 'Name', 'Price'];
-  if (headers.length < requiredHeaders.length + 1 || requiredHeaders.some((header, index) => header !== headers[index])) throw new Error('Include Ticker, Name, Price, and at least one Account column from the downloaded template.');
-  const hasDividendGrowthRate = headers[requiredHeaders.length] === dividendGrowthRateImportHeader;
-  const accountHeaderOffset = requiredHeaders.length + (hasDividendGrowthRate ? 1 : 0);
-  if (headers.length < accountHeaderOffset + 1) throw new Error('Include Ticker, Name, Price, and at least one Account column from the downloaded template.');
-  const accountByHeader = new Map(
-    investmentAccounts.filter(isHoldingsEligibleAccount).map((account) => [
-      importAccountHeader(account),
-      account,
-    ]),
-  );
-  const selectedAccounts = headers.slice(accountHeaderOffset).map((header) => accountByHeader.get(header));
-  if (selectedAccounts.some((account) => !account) || new Set(selectedAccounts.map((account) => account?.id)).size !== selectedAccounts.length) throw new Error('Each Account column must match a configured investment account and may appear only once.');
-  const symbols = new Set<string>();
-  return lines.slice(1).map((line, index) => {
-    const values = line.split(',').map((value) => value.trim());
-    const [symbol, name, rawPrice] = values;
-    const rawDividendGrowthRate = hasDividendGrowthRate ? values[requiredHeaders.length] : undefined;
-    const rawQuantities = values.slice(accountHeaderOffset);
-    const price = Number(rawPrice);
-    if (values.length !== headers.length || !/^[A-Za-z0-9.-]{1,20}$/.test(symbol) || !name || name.length > 200 || !Number.isFinite(price) || price <= 0 || price > 1_000_000) throw new Error(`Row ${index + 2} is invalid.`);
-    const dividendGrowthRatePercent = rawDividendGrowthRate === '' || rawDividendGrowthRate === undefined ? null : Number(rawDividendGrowthRate);
-    if (hasDividendGrowthRate && dividendGrowthRatePercent !== null && (!Number.isFinite(dividendGrowthRatePercent) || dividendGrowthRatePercent < -100)) throw new Error(`Row ${index + 2} has an invalid dividend growth rate.`);
-    const accountPositions = rawQuantities.map((rawQuantity, quantityIndex) => {
-      const quantity = rawQuantity === '' ? 0 : Number(rawQuantity);
-      if (!Number.isFinite(quantity) || quantity < 0 || quantity > 1_000_000_000) throw new Error(`Row ${index + 2} has an invalid account quantity.`);
-      return { accountId: selectedAccounts[quantityIndex]!.id, quantity, costBasis: null };
-    });
-    const normalized = symbol.toUpperCase();
-    if (symbols.has(normalized)) throw new Error(`Ticker ${normalized} appears more than once.`);
-    symbols.add(normalized);
-    const row: HoldingImportRow = { symbol: normalized, name, price, accountPositions };
-    if (hasDividendGrowthRate) {
-      row.dividendGrowthRate = dividendGrowthRatePercent === null ? null : dividendGrowthRatePercent / 100;
-    }
-    return row;
-  });
-};
-export const parsePassiveIncomeImport = (csv: string): PassiveIncomeImportRow[] => {
-  const lines = csv.replace(/^\uFEFF/, '').split(/\r?\n/).filter((line) => line.trim());
-  if (lines.length < 2 || lines.length > PAYMENT_IMPORT_MAX_ROWS + 1) throw new Error('The file must contain 1 to 500 payment rows.');
-  const headers = lines[0].split(',').map((header) => header.trim());
-  const requiredHeaders = ['Ticker', 'Ex Dividend Date', 'Payment Date', 'Amount'];
-  if (headers.length !== requiredHeaders.length || requiredHeaders.some((header, index) => headers[index] !== header)) throw new Error('Use the downloaded template with Ticker, Ex Dividend Date, Payment Date, and Amount columns.');
-  const payments = new Set<string>();
-  return lines.slice(1).map((line, index) => {
-    const [rawSymbol, exDividendDate, paymentDate, rawAmount, ...extraValues] = line.split(',').map((value) => value.trim());
-    const amount = Number(rawAmount);
-    const symbol = rawSymbol.toUpperCase();
-    if (extraValues.length || !/^[A-Z0-9.-]{1,20}$/.test(symbol) || !isIsoDate(exDividendDate) || (paymentDate && !isIsoDate(paymentDate)) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) throw new Error(`Row ${index + 2} is invalid.`);
-    const paymentKey = `${symbol}-${paymentDate || exDividendDate}`;
-    if (payments.has(paymentKey)) throw new Error(`Ticker ${symbol} has more than one payment on ${paymentDate || exDividendDate}.`);
-    payments.add(paymentKey);
-    return { symbol, payout: { exDividendDate, paymentDate: paymentDate || null, amount, source: 'user', mode: 'manual' } };
-  });
-};
 const mergeRefreshedSecurityDetails = (
   current: Holding[],
   refreshed: Holding[],
@@ -209,7 +119,6 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
   const [isSaving, setIsSaving] = useState(false);
   const pendingHoldingSaveRef = useRef(false);
   const [isImporting, setIsImporting] = useState(false);
-  const [isImportingPayments, setIsImportingPayments] = useState(false);
   const [selectedHoldingId, setSelectedHoldingId] = useState<string | null>(null);
   const {
     activeRowKey: editingHoldingId,
@@ -217,7 +126,6 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
     tableProps: rowRetentionTableProps,
   } = useFinanceTableRowRetention();
   const importInputRef = useRef<HTMLInputElement>(null);
-  const paymentInputRef = useRef<HTMLInputElement>(null);
   const [refreshingHoldingIds, setRefreshingHoldingIds] = useState<Set<string>>(() => new Set());
   const [refreshingDividendHoldingIds, setRefreshingDividendHoldingIds] = useState<Set<string>>(() => new Set());
   const [isRefreshingAll, setIsRefreshingAll] = useState(false);
@@ -226,6 +134,9 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
   const closeSecurityDetails = useCallback(() => setSecurityDetailsHolding(null), []);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const isChangingHoldings = isSaving || isImporting;
+  const isImportBlocked = isChangingHoldings || isRefreshingAll ||
+    refreshingHoldingIds.size > 0 || refreshingDividendHoldingIds.size > 0;
 
   useEffect(() => {
     void (async () => {
@@ -412,56 +323,85 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
   };
 
   const downloadImportTemplate = () => {
-    const template = createHoldingImportTemplate(accounts, holdings);
+    if (!selectedAccount) return;
+    const template = createHoldingImportTemplate(selectedAccount, holdings);
     const url = URL.createObjectURL(new Blob([template], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'holdings-import-template.csv';
+    link.download = 'holdings.csv';
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  const openImportPicker = () => {
+    if (dirtyHoldingIds.size) {
+      setSuccessMessage(null);
+      setError('Save your holdings changes before importing a CSV.');
+      return;
+    }
+    importInputRef.current?.click();
   };
 
   const importHoldingDetails = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
-    if ((file.type && file.type !== 'text/csv') || !file.name.toLowerCase().endsWith('.csv')) { setError('Upload a CSV file created from the holdings template.'); return; }
-    if (file.size === 0 || file.size > HOLDINGS_IMPORT_MAX_BYTES) { setError('The import file must be between 1 byte and 1 MB.'); return; }
-    if (!holdingRepository.importHoldingDetails) { setError('Holdings import is unavailable.'); return; }
-    setIsImporting(true); setError(null); setSuccessMessage(null);
+    if (!file || !selectedAccount || isImportBlocked || pendingHoldingSaveRef.current) return;
+    setSuccessMessage(null);
+    if (dirtyHoldingIds.size) {
+      setError('Save your holdings changes before importing a CSV.');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      setError('Upload a CSV file created from the holdings template.');
+      return;
+    }
+    if (file.size === 0 || file.size > HOLDINGS_IMPORT_MAX_BYTES) {
+      setError('The import file must be between 1 byte and 1 MB.');
+      return;
+    }
+    if (!holdingRepository.importHoldingDetails) {
+      setError('Holdings import is unavailable.');
+      return;
+    }
+
+    pendingHoldingSaveRef.current = true;
+    setIsImporting(true);
+    setError(null);
+    let requestStarted = false;
     try {
-      const result = await holdingRepository.importHoldingDetails(parseHoldingImport(await file.text(), accounts));
-      setHoldings((current) => mergeRefreshedSecurityDetails(current, result.holdings));
-      setSuccessMessage(result.unmatchedSymbols.length ? `${result.holdings.length} holding details updated. No matching holding for ${result.unmatchedSymbols.join(', ')}.` : `${result.holdings.length} holding details updated.`);
-    } catch (importError) { setError(importError instanceof Error ? importError.message : 'Unable to import holding details.'); }
-    finally { setIsImporting(false); }
-  };
-  const downloadPaymentTemplate = () => {
-    const template = ['Ticker,Ex Dividend Date,Payment Date,Amount', ...holdings.map((holding) => `${holding.security.symbol},,,`), ''].join('\r\n');
-    const url = URL.createObjectURL(new Blob([template], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'payments-import-template.csv';
-    link.click();
-    URL.revokeObjectURL(url);
+      const rows = parseHoldingImport(await file.text(), selectedAccount);
+      requestStarted = true;
+      const imported = await holdingRepository.importHoldingDetails({
+        accountId: selectedAccount.id,
+        accountName: selectedAccount.name,
+        rows,
+      });
+      setHoldings((current) => {
+        const byId = new Map(current.map((holding) => [holding.id, holding]));
+        for (const holding of imported) byId.set(holding.id, holding);
+        return [...byId.values()];
+      });
+      clearEditingHolding();
+      setSuccessMessage(`Imported ${imported.length} ${imported.length === 1 ? 'holding' : 'holdings'} for ${selectedAccount.name}.`);
+    } catch (importError) {
+      const mayHaveSaved = requestStarted && (!(importError instanceof ApiError) || importError.status >= 500 || importError.status === 409);
+      if (mayHaveSaved) {
+        setError('Could not confirm the full import. You can retry the same CSV.');
+        try {
+          const saved = await (holdingRepository.reloadHoldings?.() ?? holdingRepository.listHoldings());
+          setHoldings(saved);
+        } catch {
+          // Keep the import error visible when the holdings reload also fails.
+        }
+      } else {
+        setError(importError instanceof Error ? importError.message : 'Unable to import holdings.');
+      }
+    } finally {
+      pendingHoldingSaveRef.current = false;
+      setIsImporting(false);
+    }
   };
 
-  const importPayments = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    if ((file.type && file.type !== 'text/csv') || !file.name.toLowerCase().endsWith('.csv')) { setError('Upload a CSV file created from the payments template.'); return; }
-    if (file.size === 0 || file.size > PAYMENT_IMPORT_MAX_BYTES) { setError('The import file must be between 1 byte and 1 MB.'); return; }
-    if (!holdingRepository.importManualPayoutDetails) { setError('Payments import is unavailable.'); return; }
-    setIsImportingPayments(true); setError(null); setSuccessMessage(null);
-    try {
-      const result = await holdingRepository.importManualPayoutDetails(parsePassiveIncomeImport(await file.text()));
-      setHoldings((current) => mergeRefreshedSecurityDetails(current, result.holdings));
-      setSuccessMessage(result.unmatchedSymbols.length ? `${result.holdings.length} payment schedules updated. No matching holding for ${result.unmatchedSymbols.join(', ')}.` : `${result.holdings.length} payment schedules updated.`);
-    } catch (importError) {
-      setError(importError instanceof Error ? importError.message : 'Unable to import payments.');
-    } finally { setIsImportingPayments(false); }
-  };
   const removeSecurityPayments = async () => {
     if (!securityDetailsHolding || !holdingRepository.removeHoldingPayments) return;
     if (refreshingHoldingIds.has(securityDetailsHolding.id) || refreshingDividendHoldingIds.has(securityDetailsHolding.id)) {
@@ -771,7 +711,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
               className="link-button holdings-refresh-action"
               type="button"
               onClick={() => void refreshAllHoldingDetails()}
-              disabled={holdings.length === 0 || isRefreshingAll || isSaving}
+              disabled={holdings.length === 0 || isRefreshingAll || isChangingHoldings}
               aria-label="Update all holdings"
               title="Update all holdings"
             >
@@ -790,35 +730,30 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
           </p>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
             <label htmlFor="holdings-account-filter">Account</label>
-            <select id="holdings-account-filter" aria-label="Filter holdings by account" value={selectedAccountFilterId} onChange={(event) => { setSelectedAccountFilterId(event.target.value); clearEditingHolding(); }}>
+            <select id="holdings-account-filter" aria-label="Filter holdings by account" value={selectedAccountFilterId} disabled={isImporting} onChange={(event) => { setSelectedAccountFilterId(event.target.value); clearEditingHolding(); }}>
               <option value="">All accounts</option>
               {managedAccounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
             </select>
-            {selectedAccountFilterId ? <button className="link-button" type="button" onClick={() => { setSelectedAccountFilterId(''); clearEditingHolding(); }}>Show all accounts</button> : null}
+            {selectedAccountFilterId ? <button className="link-button" type="button" disabled={isImporting} onClick={() => { setSelectedAccountFilterId(''); clearEditingHolding(); }}>Show all accounts</button> : null}
           </div>
         </div>
         <div className="funding-section-actions">
-          <input ref={importInputRef} type="file" accept=".csv,text/csv" hidden onChange={(event) => void importHoldingDetails(event)} />
-          <input ref={paymentInputRef} type="file" accept=".csv,text/csv" hidden onChange={(event) => void importPayments(event)} />
-          <details className="csv-action-menu">
-            <summary className="secondary-action compact-add-action">Download</summary>
-            <div className="csv-action-menu-items">
-              <button type="button" onClick={downloadImportTemplate}>Holdings</button>
-              <button type="button" onClick={downloadPaymentTemplate}>Payments</button>
-            </div>
-          </details>
-          <details className="csv-action-menu">
-            <summary className="secondary-action compact-add-action">Import</summary>
-            <div className="csv-action-menu-items">
-              <button type="button" onClick={() => importInputRef.current?.click()} disabled={isImporting || isSaving}>{isImporting ? 'Holdings…' : 'Holdings'}</button>
-              <button type="button" onClick={() => paymentInputRef.current?.click()} disabled={isImportingPayments || holdings.length === 0}>{isImportingPayments ? 'Payments…' : 'Payments'}</button>
-            </div>
-          </details>
+          {selectedAccount ? (
+            <>
+              <input ref={importInputRef} type="file" accept=".csv,text/csv" hidden onChange={(event) => void importHoldingDetails(event)} />
+              <button className="secondary-action compact-add-action" type="button" onClick={downloadImportTemplate} disabled={isChangingHoldings}>
+                Download CSV
+              </button>
+              <button className="secondary-action compact-add-action" type="button" onClick={openImportPicker} disabled={isImportBlocked}>
+                {isImporting ? 'Importing CSV…' : 'Import CSV'}
+              </button>
+            </>
+          ) : null}
           <button
             className="secondary-action compact-add-action"
             type="button"
             onClick={() => setIsAddDialogOpen(true)}
-            disabled={managedAccounts.length === 0}
+            disabled={managedAccounts.length === 0 || isImporting}
           >
             Add Security
           </button>
@@ -826,7 +761,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
             className="primary-action compact-add-action"
             type="button"
             onClick={() => void saveQuantityChanges()}
-            disabled={dirtyHoldingIds.size === 0 || isSaving}
+            disabled={dirtyHoldingIds.size === 0 || isChangingHoldings}
           >
             {isSaving ? 'Saving...' : 'Save changes'}
           </button>
@@ -889,7 +824,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                         {isCashSecurity(holding.security) ? (
                           <span className="excel-cell-val">{holding.security.name}</span>
                         ) : (
-                          <button className="link-button holdings-security-link" type="button" disabled={isSaving || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)} onClick={(event) => { event.stopPropagation(); setSecurityDetailsHolding(holding); }} aria-label={`View ${holding.security.symbol} security details`}>{holding.security.name}</button>
+                          <button className="link-button holdings-security-link" type="button" disabled={isChangingHoldings || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)} onClick={(event) => { event.stopPropagation(); setSecurityDetailsHolding(holding); }} aria-label={`View ${holding.security.symbol} security details`}>{holding.security.name}</button>
                         )}
                         <small>{formatLastUpdated(holding.security.detailsUpdatedAt)}</small>
                         {holding.security.dividendResearchRetrievedAt ? <small>{holding.security.dividendResearchProvider === 'stub' ? 'Stub data' : 'Dividend data'} · {formatLastUpdated(holding.security.dividendResearchRetrievedAt)}</small> : null}
@@ -908,6 +843,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                       {isCashSecurity(holding.security) ? <FinanceMoneyCellValue value={1} formatValue={(value) => currencyFormatter.format(value)} /> : <FinanceMoneyCellInput
                           value={price}
                           formatValue={formatMoney}
+                          readOnly={isImporting}
                           onValueChange={(value) => updatePrice(holding.id, value)}
                           focusId={`holding-${holding.id}-price`}
 
@@ -925,6 +861,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                         <FinanceMoneyCellInput
                           value={getQuantity(holding, account.id)}
                           formatValue={formatQuantity}
+                          readOnly={isImporting}
                           onValueChange={(value) => updateQuantity(holding.id, account.id, value)}
                           focusId={`holding-${holding.id}-${account.id}`}
 
@@ -939,7 +876,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                           className="link-button holdings-refresh-action"
                           type="button"
                           onClick={() => void refreshHoldingDividends(holding)}
-                          disabled={isSaving || holding.manageDividends === false || dirtyHoldingIds.has(holding.id) || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
+                          disabled={isChangingHoldings || holding.manageDividends === false || dirtyHoldingIds.has(holding.id) || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
                           aria-label={`Update ${holding.security.symbol} dividends`}
                           aria-busy={refreshingDividendHoldingIds.has(holding.id)}
                           title={holding.manageDividends === false ? 'Manage Dividends is off' : dirtyHoldingIds.has(holding.id) ? 'Save changes before updating dividends' : `Update ${holding.security.symbol} dividends`}
@@ -950,7 +887,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                           className="link-button holdings-refresh-action"
                           type="button"
                           onClick={() => void refreshHoldingDetails(holding.id)}
-                          disabled={isSaving || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
+                          disabled={isChangingHoldings || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
                           aria-label={`Update ${holding.security.symbol} holding`}
                           title={`Update ${holding.security.symbol}`}
                         >
@@ -968,7 +905,7 @@ export function HoldingsPage({ accountRepository, holdingRepository, period }: H
                           className="link-button link-button-danger holdings-remove-action"
                           type="button"
                           onClick={() => void removeHolding(holding)}
-                          disabled={isSaving || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
+                          disabled={isChangingHoldings || refreshingHoldingIds.has(holding.id) || refreshingDividendHoldingIds.has(holding.id)}
                           aria-label={`Remove ${holding.security.symbol} holding`}
                         >
                           <span className="material-symbols-outlined" aria-hidden="true">delete</span>

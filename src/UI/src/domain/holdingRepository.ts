@@ -1,9 +1,7 @@
 import type {
   Holding,
   HoldingDraft,
-  HoldingImportResult,
-  HoldingImportRow,
-  PassiveIncomeImportRow,
+  HoldingImport,
   SecurityPayoutDetails,
   SecurityDetailsRefreshResult,
   SecurityMetadata,
@@ -16,8 +14,7 @@ export type HoldingRepository = {
   createHolding: (draft: HoldingDraft) => Promise<Holding>;
   updateHolding: (id: string, draft: HoldingDraft) => Promise<Holding>;
   updateHoldingsBatch: (changes: Array<{ id: string; draft: HoldingDraft }>) => Promise<Holding[]>;
-  importHoldingDetails?: (rows: HoldingImportRow[]) => Promise<HoldingImportResult>;
-  importManualPayoutDetails?: (rows: PassiveIncomeImportRow[]) => Promise<HoldingImportResult>;
+  importHoldingDetails?: (request: HoldingImport) => Promise<Holding[]>;
   purgePaymentData?: () => Promise<Holding[]>;
   removeHoldingPayments?: (id: string) => Promise<Holding>;
   deleteHolding: (id: string) => Promise<void>;
@@ -241,54 +238,55 @@ export function createMockHoldingRepository(): HoldingRepository {
       holdings = [...holdings, next];
       return { ...next };
     },
-    importHoldingDetails: async (rows) => {
-      const rowsBySymbol = new Map(rows.map((row) => [row.symbol.toLowerCase(), row]));
-      const matchedSymbols = new Set(holdings.map((holding) => holding.security.symbol.toLowerCase()));
-      const updatedIds = new Set<string>();
-      holdings = holdings.map((holding) => {
-        const row = rowsBySymbol.get(holding.security.symbol.toLowerCase());
-        if (!row) return holding;
-        updatedIds.add(holding.id);
-        return {
-          ...holding,
-          security: {
-            ...holding.security,
-            name: row.name,
-            price: row.price,
-            ...('dividendGrowthRate' in row ? { dividendGrowthRate: row.dividendGrowthRate } : {}),
+    importHoldingDetails: async ({ accountId, rows }) => {
+      const bySymbol = new Map(holdings.map((holding) => [holding.security.symbol.toUpperCase(), holding]));
+      const timestamp = nowIso();
+      const imported = rows.map(({ symbol, name, price, quantity }): Holding => {
+        const ticker = symbol.toUpperCase();
+        const existing = bySymbol.get(ticker);
+        const newPosition = { accountId, quantity, costBasis: null };
+        if (!existing) {
+          const cash = ticker === 'CASH';
+          return {
+            id: `holding-${crypto.randomUUID().slice(0, 8)}`,
+            manageDividends: true,
+            security: {
+              symbol: ticker,
+              name: cash ? 'Cash' : name,
+              exchange: cash ? 'Cash' : 'Unknown',
+              assetType: cash ? 'Cash' : 'Unknown',
+              currency: 'USD',
+              price: cash ? 1 : price,
+              detailsStatus: price === null && !cash ? null : 'manual',
+            },
+            accountPositions: [newPosition],
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          };
+        }
+
+        const position = existing.accountPositions.find((item) => item.accountId === accountId);
+        const accountPositions = position
+          ? existing.accountPositions.map((item) => item.accountId === accountId ? { ...item, quantity } : item)
+          : [...existing.accountPositions, newPosition];
+        const security = price === null || price === existing.security.price || isCashSecurity(existing.security)
+          ? existing.security
+          : {
+            ...existing.security,
+            price,
             detailsStatus: 'manual',
+            detailsUpdatedAt: null,
             priceAsOf: null,
             priceSourceUrl: null,
             priceBasis: null,
-            detailsUpdatedAt: nowIso(),
-          },
-          accountPositions: row.accountPositions,
-          updatedAt: nowIso(),
-        };
+          };
+        if (position?.quantity === quantity && security === existing.security) return existing;
+        return { ...existing, security, accountPositions, updatedAt: timestamp };
       });
-      return {
-        holdings: holdings.filter((holding) => updatedIds.has(holding.id)).map((holding) => ({ ...holding, security: { ...holding.security } })),
-        unmatchedSymbols: rows.filter((row) => !matchedSymbols.has(row.symbol.toLowerCase())).map((row) => row.symbol),
-      };
-    },
-    importManualPayoutDetails: async (rows) => {
-      const rowsBySymbol = new Map<string, SecurityPayoutDetails[]>();
-      for (const row of rows) {
-        const symbol = row.symbol.toLowerCase();
-        rowsBySymbol.set(symbol, [...(rowsBySymbol.get(symbol) ?? []), { ...row.payout, mode: 'manual' }]);
-      }
-      const updatedIds = new Set<string>();
-      const matchedSymbols = new Set(holdings.map((holding) => holding.security.symbol.toLowerCase()));
-      holdings = holdings.map((holding) => {
-        const payouts = rowsBySymbol.get(holding.security.symbol.toLowerCase());
-        if (!payouts) return holding;
-        updatedIds.add(holding.id);
-        return { ...holding, security: { ...holding.security, payoutDetails: mergeDividendPayouts(holding.security.sourcePayoutDetails ?? [], payouts), manualPayoutDetails: payouts }, updatedAt: nowIso() };
-      });
-      return {
-        holdings: holdings.filter((holding) => updatedIds.has(holding.id)).map((holding) => ({ ...holding, security: { ...holding.security } })),
-        unmatchedSymbols: [...rowsBySymbol.keys()].filter((symbol) => !matchedSymbols.has(symbol)).map((symbol) => symbol.toUpperCase()),
-      };
+      const byId = new Map(holdings.map((holding) => [holding.id, holding]));
+      for (const holding of imported) byId.set(holding.id, holding);
+      holdings = [...byId.values()];
+      return structuredClone(imported);
     },
     purgePaymentData: async () => {
       holdings = holdings.map((holding) => ({

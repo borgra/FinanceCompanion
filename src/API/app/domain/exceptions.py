@@ -18,6 +18,10 @@ class ValidationError(DomainError):
     """Raised when input data is invalid."""
 
 
+class HoldingConflictError(DomainError):
+    """Raised when holdings keep changing during a merge."""
+
+
 class ResearchRateLimitError(DomainError):
     """A server-enforced research budget or in-flight reservation is active."""
 
